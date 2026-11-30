@@ -57,34 +57,54 @@ async function signInToAccount(popup) {
   });
 }
 
+/** The open approval page is still the connection `capturedHref` names, and nothing else on this account. */
+async function requireCapturedConnection(page, capturedHref) {
+  const expected = new URL(capturedHref);
+  const expectedId = expected.searchParams.get("connection_id");
+  let current = null;
+  try { current = new URL(page.url()); } catch { current = null; }
+  const keys = current ? [...current.searchParams.keys()] : [];
+  const id = current?.searchParams.get("connection_id");
+  const same = current
+    && current.origin === expected.origin
+    && current.pathname === expected.pathname
+    && !current.username && !current.password && !current.hash
+    && keys.length === 1 && keys[0] === "connection_id"
+    && current.searchParams.getAll("connection_id").length === 1
+    && id === expectedId;
+  if (!same) await failClosed(page, "The approval page is a different connection. Approve was not pressed.");
+}
+
 /**
- * Opens the plugin page's `link` to DinkusKit.com and presses Approve <service>, only when that page asks to
- * connect this store to `service`. A signed-out account is signed in with the test inbox first; the connect
- * page sends that sign-in to /account with no way back, so the same connect address is opened again after.
- * DinkusKit.com must send the owner back to `landing`, the plugin's page on this store, and its own load
- * finishes the Connect, so the window stays open until `ready` (a locator on it) shows.
+ * Opens `href`, the approval address captured for this run, and presses Approve <service> only when that
+ * page still asks to connect this store to `service` for that same connection. The link is not clicked:
+ * its href can change after it is read, and the click would open the new address. A signed-out account
+ * is signed in with the test inbox first; the connect page sends that sign-in to /account with no way
+ * back, so the same captured address is opened again after. DinkusKit.com must send the owner back to
+ * `landing`, the plugin's page on this store, and its own load finishes the Connect, so the approval
+ * page stays open until `ready` (a locator on it) shows.
  */
 export async function approveAtDinkusKit(page, { link, href, service, landing, ready }) {
+  const capturedHref = href;
   const approval = page.locator("main").getByRole("link", { name: link, exact: true });
   let live = null;
   try { live = await approval.getAttribute("href"); } catch { live = null; }
-  if (live !== href) throw new Error(`${link} changed before approval.`);
-  if (!authorizeHref(href, config.account)) await failClosed(page, `${link} does not open DinkusKit's connect page.`);
-  const popupPromise = page.context().waitForEvent("page", { timeout: 15_000 }).catch(() => null);
+  if (live !== capturedHref) throw new Error(`${link} changed before approval.`);
+  if (!authorizeHref(capturedHref, config.account)) await failClosed(page, `${link} does not open DinkusKit's connect page.`);
   try { live = await approval.getAttribute("href"); } catch { live = null; }
-  if (live !== href) throw new Error(`${link} changed before approval.`);
-  await approval.click();
-  const popup = await popupPromise;
-  const consent = popup ?? page;
+  if (live !== capturedHref) throw new Error(`${link} changed before approval.`);
+  const consent = await page.context().newPage();
   const approveName = `Approve ${service}`;
   try {
-    if (popup) await filterPage(popup, config);
+    await filterPage(consent, config);
+    await consent.goto(capturedHref);
     await consent.waitForLoadState("domcontentloaded");
     if (consent.url().startsWith(`${config.account}/account/sign-in`)) {
       await signInToAccount(consent);
-      await consent.goto(href);
+      await consent.goto(capturedHref);
       await consent.waitForLoadState("domcontentloaded");
     }
+    await requireCapturedConnection(consent, capturedHref);
     const heading = consent.getByRole("heading", { name: CONSENT_HEADING, exact: true });
     await heading.waitFor({ timeout: 30_000 }).catch(async () => {
       await failClosed(consent, "DinkusKit did not show Connect this store?.");
@@ -100,6 +120,7 @@ export async function approveAtDinkusKit(page, { link, href, service, landing, r
       const said = (await consent.locator("body").innerText()).split("\n").map(line => line.trim()).find(Boolean) ?? "";
       await failClosed(consent, said || `DinkusKit's connect page has no ${approveName} button.`);
     }
+    await requireCapturedConnection(consent, capturedHref);
     await approve.click();
     // DinkusKit answers by sending the page on: back to the store, back to the connect page with
     // ?error=<reason>, or to another account page (sites, sign-in) for a refusal it can't show there.
@@ -121,9 +142,9 @@ export async function approveAtDinkusKit(page, { link, href, service, landing, r
       await failClosed(consent, `The plugin's page did not open after ${approveName}.`);
     });
   } finally {
-    if (popup) await popup.close().catch(() => {});
+    await consent.close().catch(() => {});
   }
-  note(`${service} used approval link`, await usedLinkRefused(page, href, service));
+  note(`${service} used approval link`, await usedLinkRefused(page, capturedHref, service));
 }
 
 /**

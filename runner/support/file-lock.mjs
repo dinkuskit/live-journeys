@@ -3,7 +3,9 @@ import { linkSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSyn
 // A lock is published by linking a finished payload into its path, so that path is never created
 // empty or half-written. A stale lock is removed only while this process holds the lock's ".recover"
 // file and the lock's inode and payload are still the stale ones it observed. A replacement is left
-// alone. Release removes the lock only when it still belongs to the holder that acquired it.
+// alone. A dead ".recover" file is not taken over: renaming it after its inode was checked can move
+// a live replacement off that path. Release removes a lock only when it still belongs to the holder
+// that acquired it.
 
 const STALE_LOCK_GRACE_MS = 5_000;
 let lockSerial = 0;
@@ -104,13 +106,12 @@ function releaseOwned(owned) {
   } catch { /* already released */ }
 }
 
-function breakStale(file, observed, depth, deadline, waitMs) {
+function breakStale(file, observed, deadline, waitMs) {
   const again = inspectLock(file);
   if (!sameLock(again, observed) || !lockIsStale(again, Date.now())) return false;
-  if (depth >= 1) return reapIfMatch(file, again);
   let owned = null;
   try {
-    owned = acquirePublished(`${file}.recover`, ownerPayload(), deadline, depth + 1, waitMs);
+    owned = acquireRecovery(file, ownerPayload(), deadline, waitMs);
     if (!owned) return false;
     const current = inspectLock(file);
     if (!sameLock(current, observed) || !lockIsStale(current, Date.now())) return false;
@@ -120,7 +121,25 @@ function breakStale(file, observed, depth, deadline, waitMs) {
   }
 }
 
-function acquirePublished(file, payload, deadline, depth, waitMs) {
+// The recovery lock is only created by linking a new name. A dead one stays where it is, so two
+// contenders cannot take turns moving it aside and both end up holding it.
+function acquireRecovery(file, payload, deadline, waitMs) {
+  const recover = `${file}.recover`;
+  for (;;) {
+    try {
+      publishLock(recover, payload);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    const observed = inspectLock(recover);
+    if (observed && observed.payload === payload) return { path: recover, payload, ino: observed.ino, dev: observed.dev };
+    if (observed && lockIsStale(observed, Date.now())) throw new Error("A stale recovery lock is still present.");
+    if (Date.now() > deadline) return null;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+  }
+}
+
+function acquirePublished(file, payload, deadline, waitMs) {
   for (;;) {
     try {
       publishLock(file, payload);
@@ -131,7 +150,7 @@ function acquirePublished(file, payload, deadline, depth, waitMs) {
     // The publish above may have won, or an earlier attempt did and the inspect raced it.
     if (observed && observed.payload === payload) return { path: file, payload, ino: observed.ino, dev: observed.dev };
     if (observed && lockIsStale(observed, Date.now())) {
-      const removed = breakStale(file, observed, depth, deadline, waitMs);
+      const removed = breakStale(file, observed, deadline, waitMs);
       if (!removed && Date.now() > deadline) return null;
       if (!removed) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
       continue;
@@ -143,7 +162,7 @@ function acquirePublished(file, payload, deadline, depth, waitMs) {
 
 /** Takes `file` for this process. Returns the hold, or null when `timeoutMs` passes. */
 export function acquireFileLock(file, { waitMs = 20, timeoutMs = 10 * 60 * 1000 } = {}) {
-  return acquirePublished(file, ownerPayload(), Date.now() + timeoutMs, 0, waitMs);
+  return acquirePublished(file, ownerPayload(), Date.now() + timeoutMs, waitMs);
 }
 
 /** Removes `held` only when that path still has the inode and payload this holder published. */
