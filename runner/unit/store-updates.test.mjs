@@ -116,3 +116,16 @@ test("the run never agrees to changed or missing signed records, other refusals,
   for (const code of ["RECORD_CONSENT_REQUIRED", "RECORD_VERIFICATION_DRIFT", "DECLARED_ACCESS_DRIFT", "UPDATE_FAILED"]) assert.equal(agreeTo(ask(code)), null);
   assert.equal(agreeTo(null), null);
 });
+
+test("route consent cannot cycle while both signed-record ids stay fixed", () => {
+  const alpha = ask("ROUTE_VISIBILITY_ESCALATION", { routeVisibilityChanges: { newlyPublic: ["orders/lookup"] } });
+  const beta = ask("ROUTE_VISIBILITY_ESCALATION", { routeVisibilityChanges: { newlyPublic: ["catalog/feed"] } });
+  const first = agreeTo(alpha);
+  assert.deepEqual(first.acknowledgedPublicRoutes, ["orders/lookup"]);
+  assert.equal(agreeTo(beta, first), null);
+  assert.equal(agreeTo(ask("ROUTE_VISIBILITY_ESCALATION", { routeVisibilityChanges: { newlyPublic: ["catalog/feed", "orders/lookup"] } }), first), null);
+  const forward = agreeTo(ask("MCP_TOOL_CONSENT_REQUIRED"), first);
+  assert.equal(forward.confirmMcpTools, true);
+  assert.deepEqual(forward.acknowledgedPublicRoutes, ["orders/lookup"]);
+  assert.equal(agreeTo(alpha, forward), null);
+});
