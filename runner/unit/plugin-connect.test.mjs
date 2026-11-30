@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { COMMERCE_CONNECT, SHIP_CONNECT, connectPlugin, emptyPasswordInput, nextConnect, pressSent, readConnect, recordPresses } from "../support/plugin-connect.mjs";
 import { shipStoreFromHref } from "../support/ship-settings.mjs";
 
@@ -150,6 +152,43 @@ test("an approval is followed only when it is the same link this run started", a
     read: async () => ({ reading: waiting, buttons: ["Check", "Cancel"] }),
   }), /cannot identify/);
   assert.equal(clicks, 0);
+});
+
+test("an approval link that changes after the identity check is not opened", async () => {
+  const attempt = "https://dinkuskit.com/account/connect?connection_id=abc";
+  const other = "https://dinkuskit.com/account/connect?connection_id=other";
+  const waiting = readConnect(commercePage(["Approve at DinkusKit.com", PENDING]), COMMERCE_CONNECT);
+  let clicks = 0;
+  let reads = 0;
+  const page = {
+    locator() {
+      const link = {
+        first() { return link; },
+        async count() { return 1; },
+        async getAttribute() {
+          reads += 1;
+          return reads >= 3 ? other : attempt;
+        },
+        async click() { clicks += 1; },
+      };
+      return { getByRole: () => link };
+    },
+    context() {
+      return { waitForEvent: () => Promise.resolve(null) };
+    },
+  };
+  const connect = process.env.DINKUS_GUARD_BASE
+    ? (await import(pathToFileURL(join(process.env.DINKUS_GUARD_BASE, "plugin-connect.mjs")).href)).connectPlugin
+    : connectPlugin;
+  await assert.rejects(connect(page, {
+    texts: COMMERCE_CONNECT,
+    started: true,
+    mayConnect: true,
+    attempt,
+    read: async () => ({ reading: waiting, buttons: ["Check", "Cancel"] }),
+  }), /changed before approval/);
+  assert.equal(clicks, 0);
+  assert.ok(reads >= 3);
 });
 
 test("a press or settings save counts as sent, and a plugin page's own load does not", () => {

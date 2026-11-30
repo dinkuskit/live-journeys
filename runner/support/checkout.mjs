@@ -1,5 +1,5 @@
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { acquireFileLock, releaseFileLock } from "./file-lock.mjs";
 import { newPage, get } from "./browser.mjs";
 import { expect } from "@playwright/test";
 import { config } from "./env.mjs";
@@ -16,48 +16,15 @@ const HUMAN_WAIT_MS = 10 * 60 * 1000;
 // The Add to cart button findPhysicalProduct chose, when the page shows more than one.
 let productId = null;
 
-function holderPid() {
-  const currentProcess = globalThis.process;
-  return currentProcess && Number.isInteger(currentProcess.pid) ? currentProcess.pid : 1;
-}
-
-/** True when `id` is not a running process. A process we are not allowed to signal still counts as running. */
-function holderGone(id) {
-  const currentProcess = globalThis.process;
-  if (!currentProcess || typeof currentProcess.kill !== "function" || !id) return false;
-  try {
-    currentProcess.kill(id, 0);
-    return false;
-  } catch (error) {
-    return error.code !== "EPERM";
-  }
-}
-
 /** One checkout at a time for this browser profile. A lock whose owner has exited is taken over. */
 function acquireCheckout(lock) {
-  const started = Date.now();
-  for (;;) {
-    try {
-      writeFileSync(lock, String(holderPid()), { flag: "wx" });
-      return;
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      let owner = "";
-      try { owner = readFileSync(lock, "utf8").trim(); } catch { continue; }
-      if (/^\d+$/.test(owner) && holderGone(Number(owner))) {
-        try { unlinkSync(lock); } catch { /* the owner may have released it */ }
-        continue;
-      }
-      if (Date.now() - started > 10 * 60 * 1000) throw new Error("Another checkout still holds this browser's cart.");
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-    }
-  }
+  const held = acquireFileLock(lock, { waitMs: 50, timeoutMs: 10 * 60 * 1000 });
+  if (!held) throw new Error("Another checkout still holds this browser's cart.");
+  return held;
 }
 
-function releaseCheckout(lock) {
-  try {
-    if (readFileSync(lock, "utf8").trim() === String(holderPid())) unlinkSync(lock);
-  } catch { /* already released */ }
+function releaseCheckout(held) {
+  releaseFileLock(held);
 }
 
 /**
@@ -65,12 +32,11 @@ function releaseCheckout(lock) {
  * checkout that replaces it stay inside one hold, so two runners cannot both decide to start one.
  */
 export async function beginOneCheckout(work) {
-  const lock = join(config.profileDir, ".checkout.lock");
-  acquireCheckout(lock);
+  const held = acquireCheckout(join(config.profileDir, ".checkout.lock"));
   try {
     return await work();
   } finally {
-    releaseCheckout(lock);
+    releaseCheckout(held);
   }
 }
 

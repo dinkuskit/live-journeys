@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
@@ -389,7 +389,7 @@ test("a timing write that stops midway, part of its bytes down, leaves the repor
   // A disk that fills at the write carrying this journey's timing fact: half the bytes land, then
   // ENOSPC, as a full disk leaves a file. Every other write goes through, as the journey's own do.
   const disk = {
-    readFileSync, renameSync, unlinkSync,
+    readFileSync, renameSync, unlinkSync, linkSync, lstatSync,
     writeFileSync(file, text) {
       if (!text.includes(`${name} timing`)) return writeFileSync(file, text);
       writeFileSync(file, text.slice(0, text.length >> 1));

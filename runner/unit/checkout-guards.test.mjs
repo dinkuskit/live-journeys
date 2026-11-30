@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { after } from "node:test";
 import { Script, createContext } from "node:vm";
+import { alive, raceRecoverers, recoverEmptyLock } from "./fixtures/lock-race.mjs";
+import { withFileLock } from "./fixtures/journey-wrapper.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "dinkus-checkout-guards-"));
 const profile = join(dir, "profile");
@@ -54,8 +56,10 @@ const config = {
 
 const checkoutSource = sourcePath instanceof URL ? fileURLToPath(sourcePath) : sourcePath;
 
-function loadCheckout() {
-  const stripped = source.replace(/^import .*$/gm, "").replace(/^export /gm, "");
+const fileLockSource = fileURLToPath(new URL("../support/file-lock.mjs", import.meta.url));
+
+function loadCheckout(overrides = {}) {
+  const stripped = withFileLock(source);
   const names = ["openCheckout", "resumeCheckout", "submitCard", "requireTestMode", "beginOneCheckout", "checkoutResume", "stripeRefusal"]
     .filter(name => new RegExp(`function ${name}\\b`).test(stripped));
   const script = new Script(`${stripped}\n({ ${names.join(", ")} });`);
@@ -67,8 +71,12 @@ function loadCheckout() {
     readFileSync,
     unlinkSync,
     writeFileSync,
+    linkSync,
+    lstatSync,
+    renameSync,
     join,
     config,
+    ...overrides,
     newPage() { throw new Error("newPage was not part of this check"); },
     get() { throw new Error("get was not part of this check"); },
     expect,
@@ -245,12 +253,13 @@ test("two runners cannot both pass the checkout check before either creates one"
   const log = join(dir, "overlap.log");
   const release = join(dir, "release");
   const childPath = join(dir, "checkout-child.mjs");
-  writeFileSync(childPath, `import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+  writeFileSync(childPath, `import { appendFileSync, existsSync, linkSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Script, createContext } from "node:vm";
-const source = readFileSync(process.env.CHECKOUT_SOURCE, "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "");
+const strip = text => text.replace(/^import .*$/gm, "").replace(/^export /gm, "");
+const source = strip(readFileSync(process.env.FILE_LOCK_SOURCE, "utf8")) + "\\n" + strip(readFileSync(process.env.CHECKOUT_SOURCE, "utf8"));
 const checkout = new Script(source + "\\n({ beginOneCheckout });").runInContext(createContext({
-  console, process, readFileSync, unlinkSync, writeFileSync, join,
+  console, process, readFileSync, unlinkSync, writeFileSync, linkSync, lstatSync, renameSync, join,
   config: { profileDir: process.env.PROFILE },
   newPage() { throw new Error("newPage"); },
   get() { throw new Error("get"); },
@@ -277,6 +286,7 @@ await checkout.beginOneCheckout(async () => {
     PATH: process.env.PATH,
     HOME: process.env.HOME,
     CHECKOUT_SOURCE: checkoutSource,
+    FILE_LOCK_SOURCE: fileLockSource,
     PROFILE: profile,
     LOG: log,
     RELEASE: release,
@@ -321,12 +331,13 @@ test("a lock left by an exited runner is taken over, and a live one is not", asy
   writeFileSync(lock, String(process.pid));
   const marker = join(dir, "alive-entered");
   const waiting = spawn(process.execPath, ["-e", `
-    import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+    import { linkSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
     import { join } from "node:path";
     import { Script, createContext } from "node:vm";
-    const source = readFileSync(process.env.CHECKOUT_SOURCE, "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "");
+    const strip = text => text.replace(/^import .*$/gm, "").replace(/^export /gm, "");
+    const source = strip(readFileSync(process.env.FILE_LOCK_SOURCE, "utf8")) + "\\n" + strip(readFileSync(process.env.CHECKOUT_SOURCE, "utf8"));
     const checkout = new Script(source + "\\n({ beginOneCheckout });").runInContext(createContext({
-      console, process, readFileSync, unlinkSync, writeFileSync, join,
+      console, process, readFileSync, unlinkSync, writeFileSync, linkSync, lstatSync, renameSync, join,
       config: { profileDir: process.env.PROFILE },
       newPage() {}, get() {}, expect() {}, openStorePage() {}, settleCheckout() {},
       ADD_TO_CART: "x", cartCount() {}, storeReturnLinks() {}, storeReturnPage() {},
@@ -337,12 +348,14 @@ test("a lock left by an exited runner is taken over, and a live one is not", asy
       PATH: process.env.PATH,
       HOME: process.env.HOME,
       CHECKOUT_SOURCE: checkoutSource,
+      FILE_LOCK_SOURCE: fileLockSource,
       PROFILE: profile,
       MARKER: marker,
     },
   });
   await sleep(400);
   assert.equal(existsSync(marker), false);
+  assert.equal(waiting.exitCode, null);
   waiting.kill("SIGTERM");
   await new Promise(resolve => waiting.on("close", resolve));
   rmSync(lock, { force: true });
@@ -374,4 +387,75 @@ test("Pay is refused when the session leaves test mode before the press", async 
   const refusal = sliceBetween("export async function stripeRefusal", "export async function failBankCheck");
   const clickAt = refusal.indexOf("pay.click");
   assert.ok(clickAt > refusal.lastIndexOf("requireTestMode", clickAt));
+});
+
+test("two recoverers of one dead lock: the previous takeover lets both in; this one keeps a single owner", { timeout: 30_000 }, async () => {
+  const legacy = await raceRecoverers({ kind: "checkout", mode: "legacy", sourcePath: checkoutSource, dir: join(dir, "race-legacy") });
+  assert.equal(legacy.overlapped, true, legacy.stderr);
+  assert.deepEqual(legacy.codes, [0, 0], legacy.stderr);
+  const stolen = Number(String(legacy.unlinkPayload).trim().split(":")[0]);
+  assert.notEqual(stolen, legacy.deadPid);
+  assert.equal(legacy.unlinkPidAlive, true, legacy.unlinkPayload);
+  assert.equal(alive(legacy.deadPid), false);
+
+  const head = await raceRecoverers({ kind: "checkout", mode: "source", sourcePath: checkoutSource, dir: join(dir, "race-head") });
+  assert.equal(head.overlapped, false, head.stderr);
+  assert.equal(head.unlinkPayload, null, head.stderr);
+  assert.equal(head.inoBefore, head.inoAfter, head.stderr);
+  assert.equal(head.payloadBefore, head.payloadAfter, head.stderr);
+  assert.deepEqual(head.codes, [0, 0], head.stderr);
+  const owner = Number(String(head.payloadBefore).trim().split(":")[0]);
+  assert.notEqual(owner, head.deadPid);
+  assert.equal(head.ownerAlive, true, head.payloadBefore);
+});
+
+test("a lock write that stops leaves no lock file", async () => {
+  const folder = join(dir, "nospace");
+  mkdirSync(folder);
+  const lock = join(folder, ".checkout.lock");
+  const previous = config.profileDir;
+  config.profileDir = folder;
+  const failing = loadCheckout({
+    writeFileSync(file, text, options) {
+      const base = String(file).slice(String(file).lastIndexOf("/") + 1);
+      if (base === ".checkout.lock" || base.endsWith(".tmp")) {
+        writeFileSync(file, "");
+        throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+      }
+      return writeFileSync(file, text, options);
+    },
+  });
+  try {
+    await assert.rejects(failing.beginOneCheckout(async () => {}), { code: "ENOSPC" });
+    assert.equal(existsSync(lock), false);
+    assert.equal(readdirSync(folder).some(name => name.endsWith(".tmp") || name === ".checkout.lock"), false);
+  } finally {
+    config.profileDir = previous;
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("an empty lock left by a stopped writer is taken over", async () => {
+  const recovered = await recoverEmptyLock({ kind: "checkout", sourcePath: checkoutSource, dir: join(dir, "empty-lock") });
+  assert.equal(recovered.done, true, recovered.stderr);
+  assert.equal(recovered.lockExists, false, recovered.stderr);
+});
+
+test("releasing a lock leaves a replacement that reused this process id", async () => {
+  const folder = join(dir, "replaced-lock");
+  mkdirSync(folder);
+  const lock = join(folder, ".checkout.lock");
+  const previous = config.profileDir;
+  config.profileDir = folder;
+  try {
+    await checkout.beginOneCheckout(async () => {
+      unlinkSync(lock);
+      writeFileSync(lock, String(process.pid));
+    });
+    assert.equal(existsSync(lock), true);
+    assert.equal(readFileSync(lock, "utf8"), String(process.pid));
+  } finally {
+    config.profileDir = previous;
+    rmSync(folder, { recursive: true, force: true });
+  }
 });

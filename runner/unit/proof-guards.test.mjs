@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadProof } from "./fixtures/journey-wrapper.mjs";
+import { alive, raceRecoverers, recoverEmptyLock } from "./fixtures/lock-race.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "dinkus-proof-guards-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -20,6 +22,12 @@ delete process.env.DINKUS_E2E_PROOF_SPLIT;
 
 const proof = await import("../support/proof.mjs");
 const proofModule = new URL("../support/proof.mjs", import.meta.url).href;
+const proofSource = process.env.DINKUS_GUARD_BASE
+  ? join(process.env.DINKUS_GUARD_BASE, "proof.mjs")
+  : fileURLToPath(new URL("../support/proof.mjs", import.meta.url));
+const proofModuleUnderTest = process.env.DINKUS_GUARD_BASE
+  ? pathToFileURL(proofSource).href
+  : proofModule;
 const runFolder = join(dir, "guards");
 const reportFile = join(runFolder, "report.json");
 const proofFile = join(runFolder, "PROOF.md");
@@ -154,7 +162,7 @@ test("an interrupted step write leaves the earlier journey in place", () => {
   writeFileSync(reportPath, JSON.stringify(earlier, null, 2));
   writeFileSync(markdownPath, "# DinkusKit live test: PASS\n\n## Earlier: PASS\n\n## Facts\n\n- kept: yes\n");
   const disk = {
-    readFileSync, renameSync, unlinkSync,
+    readFileSync, renameSync, unlinkSync, linkSync, lstatSync,
     writeFileSync(file, text, options) {
       const base = file.slice(file.lastIndexOf("/") + 1);
       if (base === "report.json" || base === "PROOF.md") {
@@ -214,4 +222,92 @@ test("two publications leave the same journeys and facts in JSON and Markdown", 
   assert.deepEqual(factNames(markdown), Object.keys(report.facts));
   assert.equal(existsSync(join(runFolder, ".report.lock")), false);
   assert.equal(readdirSync(runFolder).some(name => name.endsWith(".tmp")), false);
+});
+
+test("two recoverers of one dead lock: the previous takeover lets both in; this one keeps a single owner", { timeout: 30_000 }, async () => {
+  const legacy = await raceRecoverers({ kind: "proof", mode: "legacy", sourcePath: proofSource, dir: join(dir, "race-legacy") });
+  assert.equal(legacy.overlapped, true, legacy.stderr);
+  assert.deepEqual(legacy.codes, [0, 0], legacy.stderr);
+  const stolen = Number(String(legacy.unlinkPayload).trim().split(":")[0]);
+  assert.notEqual(stolen, legacy.deadPid);
+  assert.equal(legacy.unlinkPidAlive, true, legacy.unlinkPayload);
+  assert.equal(alive(legacy.deadPid), false);
+
+  const head = await raceRecoverers({ kind: "proof", mode: "source", sourcePath: proofSource, dir: join(dir, "race-head") });
+  assert.equal(head.overlapped, false, head.stderr);
+  assert.equal(head.unlinkPayload, null, head.stderr);
+  assert.equal(head.inoBefore, head.inoAfter, head.stderr);
+  assert.equal(head.payloadBefore, head.payloadAfter, head.stderr);
+  assert.deepEqual(head.codes, [0, 0], head.stderr);
+  const owner = Number(String(head.payloadBefore).trim().split(":")[0]);
+  assert.notEqual(owner, head.deadPid);
+  assert.equal(head.ownerAlive, true, head.payloadBefore);
+  assert.equal(head.facts?.["owner-first"], "first");
+  assert.equal(head.facts?.["owner-second"], "second");
+});
+
+test("a lock that is never finished is not left behind", () => {
+  const folder = join(dir, "nospace");
+  mkdirSync(folder);
+  const lock = join(folder, ".report.lock");
+  const copy = loadProof({
+    readFileSync, renameSync, unlinkSync, linkSync, lstatSync, join,
+    writeFileSync(file, text, options) {
+      const base = String(file).slice(String(file).lastIndexOf("/") + 1);
+      if (base === ".report.lock" || base.endsWith(".tmp")) {
+        writeFileSync(file, "");
+        throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+      }
+      return writeFileSync(file, text, options);
+    },
+    config: { runDir: folder, runId: "nospace", mode: "full", store: "https://store.example", ship: "https://ship.dinkuskit.com" },
+  }, readFileSync(proofSource, "utf8"));
+  assert.throws(() => copy.note("space", "none"), { code: "ENOSPC" });
+  assert.equal(existsSync(lock), false);
+  assert.equal(readdirSync(folder).some(name => name.endsWith(".tmp") || name === ".report.lock"), false);
+});
+
+test("an empty lock left by a stopped writer is taken over", async () => {
+  const recovered = await recoverEmptyLock({ kind: "proof", sourcePath: proofSource, dir: join(dir, "empty-lock") });
+  assert.equal(recovered.done, true, recovered.stderr);
+  assert.equal(recovered.lockExists, false, recovered.stderr);
+});
+
+test("a replaced lock is kept when this holder lets go", async () => {
+  const runId = "replaced-lock";
+  const folder = join(dir, runId);
+  const lock = join(folder, ".report.lock");
+  const hold = join(dir, "replaced-hold");
+  const doneFile = join(dir, "replaced-done");
+  const code = `
+    import { writeFileSync } from "node:fs";
+    const proof = await import(process.env.PROOF_MODULE);
+    proof.note("replaced", "kept");
+    writeFileSync(process.env.DONE_FILE, "done");
+  `;
+  const proc = spawn(process.execPath, ["--input-type=module", "-e", code], {
+    env: childEnv({
+      PROOF_MODULE: proofModuleUnderTest,
+      DINKUS_E2E_RUN: runId,
+      DINKUS_E2E_PROOF_HOLD: hold,
+      DONE_FILE: doneFile,
+    }),
+  });
+  let stderr = "";
+  proc.stderr.on("data", chunk => { stderr += chunk; });
+  const closed = new Promise(resolve => proc.on("close", status => resolve(status)));
+  try {
+    await until(hold, "the replacement hold");
+    const owner = readFileSync(lock, "utf8").trim().split(":")[0];
+    assert.equal(owner, String(proc.pid));
+    unlinkSync(lock);
+    writeFileSync(lock, String(proc.pid));
+    rmSync(hold, { force: true });
+    assert.equal(await closed, 0, stderr);
+    assert.equal(existsSync(lock), true);
+    assert.equal(readFileSync(lock, "utf8"), String(proc.pid));
+  } finally {
+    rmSync(hold, { force: true });
+    if (proc.exitCode === null) proc.kill("SIGTERM");
+  }
 });

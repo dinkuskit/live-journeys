@@ -1,6 +1,7 @@
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { config } from "./env.mjs";
+import { acquireFileLock, releaseFileLock } from "./file-lock.mjs";
 
 const reportFile = join(config.runDir, "report.json");
 const proofFile = join(config.runDir, "PROOF.md");
@@ -13,42 +14,14 @@ function holderPid() {
   return currentProcess && Number.isInteger(currentProcess.pid) ? currentProcess.pid : 1;
 }
 
-/** True when `id` is not a running process. A process we are not allowed to signal still counts as running. */
-function holderGone(id) {
-  const currentProcess = globalThis.process;
-  if (!currentProcess || typeof currentProcess.kill !== "function" || !id) return false;
-  try {
-    currentProcess.kill(id, 0);
-    return false;
-  } catch (error) {
-    return error.code !== "EPERM";
-  }
-}
-
 function acquire(lock) {
-  const started = Date.now();
-  for (;;) {
-    try {
-      writeFileSync(lock, String(holderPid()), { flag: "wx" });
-      return;
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      let owner = "";
-      try { owner = readFileSync(lock, "utf8").trim(); } catch { continue; }
-      if (/^\d+$/.test(owner) && holderGone(Number(owner))) {
-        try { unlinkSync(lock); } catch { /* the owner may have released it */ }
-        continue;
-      }
-      if (Date.now() - started > 10 * 60 * 1000) throw new Error("The proof report stayed locked too long.");
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-    }
-  }
+  const held = acquireFileLock(lock, { waitMs: 20, timeoutMs: 10 * 60 * 1000 });
+  if (!held) throw new Error("The proof report stayed locked too long.");
+  return held;
 }
 
-function release(lock) {
-  try {
-    if (readFileSync(lock, "utf8").trim() === String(holderPid())) unlinkSync(lock);
-  } catch { /* already released */ }
+function release(held) {
+  releaseFileLock(held);
 }
 
 /** Waits until `file` is removed. The caller writes it so a check can overlap two publications. */
@@ -71,8 +44,7 @@ function waitUntilGone(file) {
  */
 function commit(change) {
   if (depth > 0) return change();
-  const lock = join(config.runDir, ".report.lock");
-  acquire(lock);
+  const held = acquire(join(config.runDir, ".report.lock"));
   depth++;
   try {
     load();
@@ -87,7 +59,7 @@ function commit(change) {
     }
   } finally {
     depth--;
-    release(lock);
+    release(held);
   }
 }
 

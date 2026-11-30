@@ -65,9 +65,15 @@ async function signInToAccount(popup) {
  * finishes the Connect, so the window stays open until `ready` (a locator on it) shows.
  */
 export async function approveAtDinkusKit(page, { link, href, service, landing, ready }) {
+  const approval = page.locator("main").getByRole("link", { name: link, exact: true });
+  let live = null;
+  try { live = await approval.getAttribute("href"); } catch { live = null; }
+  if (live !== href) throw new Error(`${link} changed before approval.`);
   if (!authorizeHref(href, config.account)) await failClosed(page, `${link} does not open DinkusKit's connect page.`);
   const popupPromise = page.context().waitForEvent("page", { timeout: 15_000 }).catch(() => null);
-  await page.locator("main").getByRole("link", { name: link, exact: true }).click();
+  try { live = await approval.getAttribute("href"); } catch { live = null; }
+  if (live !== href) throw new Error(`${link} changed before approval.`);
+  await approval.click();
   const popup = await popupPromise;
   const consent = popup ?? page;
   const approveName = `Approve ${service}`;

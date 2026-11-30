@@ -228,9 +228,12 @@ export async function connectPlugin(page, { texts, open, read, landing, ready, s
     // Connect, Cancel and Approve change which DinkusKit.com store the plugin answers to, or stop a Connect.
     if (!mayConnect) throw new Error(`${plugin} isn't connected to DinkusKit.com, and only the beta store, ${BETA_STORE.store}, gets a plugin connected by a run.`);
     if (decision.action === "approve") {
-      const href = await pendingHref(page);
-      if (!bound || href !== bound) throw new Error(`${plugin} offered a different approval than the one this run started.`);
-      await approveAtDinkusKit(page, { link: APPROVE_LINK, href, service, landing, ready });
+      if (!bound) throw new Error(`${plugin} is waiting on an approval this run cannot identify.`);
+      const live = await pendingHref(page);
+      if (live !== bound) throw new Error(`${plugin} offered a different approval than the one this run started.`);
+      // `bound` is the approval this run started. The open below checks that same address again and
+      // refuses when the link has changed, instead of following whatever the page shows now.
+      await approveAtDinkusKit(page, { link: APPROVE_LINK, href: bound, service, landing, ready });
       approved = true;
       // The plugin's page checks a waiting Connect when it loads, once DinkusKit.com's poll interval has passed.
       await open(page);
