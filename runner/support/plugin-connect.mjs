@@ -77,14 +77,20 @@ export function readConnect(text, plugin) {
  * and Check only after this run's approval. A Connect that was already waiting when the run came is
  * cancelled first, so the run approves only what it started; Cancel keeps any key the plugin already has.
  */
-export function nextConnect(reading, buttons, { plugin, service, started = false, approved = false, checks = 0 }) {
+export function nextConnect(reading, buttons, { plugin, service, started = false, approved = false, checks = 0, attempt = null, pendingAttempt = null }) {
   const blocked = because => ({ action: "blocked", because });
   const press = name => ({ action: "press", name });
   if (reading.siteId) return { action: "connected", siteId: reading.siteId };
   if (reading.adminOnly) return blocked(`${plugin} says only an Administrator connects it, and the store admin sign-in isn't one.`);
   if (reading.commerceFirst) return blocked(`${plugin} says to connect Commerce first: Commerce's own Connect hasn't finished for this store.`);
   if (reading.pending) {
-    if (!started) return buttons.includes("Cancel") ? press("Cancel") : blocked(`${plugin} waits for an approval this run didn't start, and offers no Cancel.`);
+    // `started` only says this invocation pressed Connect. The approval itself is the link's address.
+    if (pendingAttempt !== attempt || !attempt) {
+      if (!started) return buttons.includes("Cancel") ? press("Cancel") : blocked(`${plugin} waits for an approval this run didn't start, and offers no Cancel.`);
+      return blocked(!attempt
+        ? `${plugin} is waiting on an approval this run cannot identify.`
+        : `${plugin} is waiting on a different approval than the one this run started.`);
+    }
     if (!approved) return { action: "approve" };
     if (checks >= CHECKS) return blocked(`${plugin} still waits for DinkusKit.com after this run's Approve ${service}${reading.notApproved ? `: "${NOT_APPROVED}"` : "."}`);
     return buttons.includes("Check") ? press("Check") : blocked(`${plugin} waits for DinkusKit.com after this run's Approve ${service}, and offers no Check.`);
@@ -154,6 +160,16 @@ export async function mainText(page, plugin) {
   return text;
 }
 
+const UNSET = Symbol("unset");
+
+/** The Approve link's address, or null when the page has none. A missing page is none. */
+async function pendingHref(page) {
+  if (!page || typeof page.locator !== "function") return null;
+  const link = page.locator("main").getByRole("link", { name: APPROVE_LINK, exact: true }).first();
+  if (!await link.count()) return null;
+  return link.getAttribute("href");
+}
+
 /** Presses the one button named `name` in the page's main area and waits for the page to answer. */
 export async function pressButton(page, name, plugin) {
   const button = page.locator("main").getByRole("button", { name, exact: true });
@@ -193,21 +209,27 @@ export async function pressAndAwait(page, button, name, plugin) {
  * `connected` is true when this run connected it. `open` opens the plugin's page, `read` reads it as
  * { reading, buttons }, `landing` is the page's path DinkusKit.com sends the owner back to, and `ready`
  * finds the page's heading. `started` says the run already pressed Connect again before handing over.
- * Without `mayConnect` a plugin that isn't connected fails before anything is pressed.
+ * `attempt` is that press's Approve link. When `started` is set and `attempt` is left out, the link
+ * on the page at the start is kept for the whole walk. Without `mayConnect` a plugin that isn't
+ * connected fails before anything is pressed.
  */
-export async function connectPlugin(page, { texts, open, read, landing, ready, started = false, mayConnect = false }) {
+export async function connectPlugin(page, { texts, open, read, landing, ready, started = false, mayConnect = false, attempt = UNSET }) {
   const { plugin, service } = texts;
   let approved = false;
   let checks = 0;
+  let bound = attempt === UNSET ? null : attempt;
+  if (started && attempt === UNSET) bound = await pendingHref(page);
   for (let turn = 0; turn < 10; turn++) {
     const { reading, buttons } = await read(page);
-    const decision = nextConnect(reading, buttons, { plugin, service, started, approved, checks });
+    const pendingAttempt = reading.pending ? await pendingHref(page) : null;
+    const decision = nextConnect(reading, buttons, { plugin, service, started, approved, checks, attempt: bound, pendingAttempt });
     if (decision.action === "connected") return { siteId: decision.siteId, connected: started };
     if (decision.action === "blocked") throw new Error(decision.because);
     // Connect, Cancel and Approve change which DinkusKit.com store the plugin answers to, or stop a Connect.
     if (!mayConnect) throw new Error(`${plugin} isn't connected to DinkusKit.com, and only the beta store, ${BETA_STORE.store}, gets a plugin connected by a run.`);
     if (decision.action === "approve") {
-      const href = await page.locator("main").getByRole("link", { name: APPROVE_LINK, exact: true }).first().getAttribute("href");
+      const href = await pendingHref(page);
+      if (!bound || href !== bound) throw new Error(`${plugin} offered a different approval than the one this run started.`);
       await approveAtDinkusKit(page, { link: APPROVE_LINK, href, service, landing, ready });
       approved = true;
       // The plugin's page checks a waiting Connect when it loads, once DinkusKit.com's poll interval has passed.
@@ -218,8 +240,15 @@ export async function connectPlugin(page, { texts, open, read, landing, ready, s
       checks++;
       await page.waitForTimeout(CHECK_PAUSE);
     }
-    if (decision.name === "Connect" || decision.name === "Connect again") started = true;
+    const connecting = decision.name === "Connect" || decision.name === "Connect again";
+    if (connecting) started = true;
     await pressButton(page, decision.name, plugin);
+    if (connecting) {
+      bound = await pendingHref(page);
+      if (!bound) throw new Error(`${plugin}'s Connect did not open an approval to finish.`);
+      approved = false;
+      checks = 0;
+    }
   }
   throw new Error(`${plugin}'s Connect didn't finish.`);
 }

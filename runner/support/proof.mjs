@@ -3,8 +3,93 @@ import { join } from "node:path";
 import { config } from "./env.mjs";
 
 const reportFile = join(config.runDir, "report.json");
+const proofFile = join(config.runDir, "PROOF.md");
 let journeys, steps, facts;
 let current = "";
+let depth = 0;
+
+function holderPid() {
+  const currentProcess = globalThis.process;
+  return currentProcess && Number.isInteger(currentProcess.pid) ? currentProcess.pid : 1;
+}
+
+/** True when `id` is not a running process. A process we are not allowed to signal still counts as running. */
+function holderGone(id) {
+  const currentProcess = globalThis.process;
+  if (!currentProcess || typeof currentProcess.kill !== "function" || !id) return false;
+  try {
+    currentProcess.kill(id, 0);
+    return false;
+  } catch (error) {
+    return error.code !== "EPERM";
+  }
+}
+
+function acquire(lock) {
+  const started = Date.now();
+  for (;;) {
+    try {
+      writeFileSync(lock, String(holderPid()), { flag: "wx" });
+      return;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      let owner = "";
+      try { owner = readFileSync(lock, "utf8").trim(); } catch { continue; }
+      if (/^\d+$/.test(owner) && holderGone(Number(owner))) {
+        try { unlinkSync(lock); } catch { /* the owner may have released it */ }
+        continue;
+      }
+      if (Date.now() - started > 10 * 60 * 1000) throw new Error("The proof report stayed locked too long.");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
+function release(lock) {
+  try {
+    if (readFileSync(lock, "utf8").trim() === String(holderPid())) unlinkSync(lock);
+  } catch { /* already released */ }
+}
+
+/** Waits until `file` is removed. The caller writes it so a check can overlap two publications. */
+function waitUntilGone(file) {
+  if (!file) return;
+  writeFileSync(file, String(holderPid()));
+  const started = Date.now();
+  for (;;) {
+    try { readFileSync(file); }
+    catch { return; }
+    if (Date.now() - started > 10_000) throw new Error("The proof report hold lasted too long.");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+}
+
+/**
+ * Reloads the report, applies `change`, and publishes JSON and Markdown together. A nested call
+ * only applies `change`: the outer publication is the one that reaches disk. `change` returns
+ * false when the report should stay as it was loaded.
+ */
+function commit(change) {
+  if (depth > 0) return change();
+  const lock = join(config.runDir, ".report.lock");
+  acquire(lock);
+  depth++;
+  try {
+    load();
+    const skip = change();
+    if (skip === false) return;
+    try {
+      waitUntilGone(globalThis.process?.env?.DINKUS_E2E_PROOF_HOLD);
+      write();
+    } catch (error) {
+      load();
+      throw error;
+    }
+  } finally {
+    depth--;
+    release(lock);
+  }
+}
 
 /**
  * Loads the run's report so far. Playwright starts a new worker after a journey fails, so the next
@@ -26,11 +111,11 @@ export const TEST_RUN = "Test run";
  * A run id used again keeps its journeys, but not the run-level failure an earlier invocation recorded.
  */
 export function startRun() {
-  load();
-  if (!journeys.includes(TEST_RUN)) return;
-  journeys = journeys.filter(name => name !== TEST_RUN);
-  steps = steps.filter(s => s.journey !== TEST_RUN);
-  write();
+  commit(() => {
+    if (!journeys.includes(TEST_RUN)) return false;
+    journeys = journeys.filter(name => name !== TEST_RUN);
+    steps = steps.filter(s => s.journey !== TEST_RUN);
+  });
 }
 
 /**
@@ -40,15 +125,16 @@ export function startRun() {
  * passed only on its retry.
  */
 export function startJourney(name, retry = 0) {
-  current = name;
-  steps = retry > 0
-    ? steps.map(s => s.journey === name ? { ...s, retried: true } : s)
-    : steps.filter(s => s.journey !== name);
-  // A journey run again, not as a retry, starts its timing over in this same write, so a try
-  // that hasn't finished (or never will) is not shown with an earlier run's entries. A retry keeps them.
-  if (!(retry > 0)) delete facts[`${name} timing`];
-  if (!journeys.includes(name)) journeys.push(name);
-  write();
+  commit(() => {
+    current = name;
+    steps = retry > 0
+      ? steps.map(s => s.journey === name ? { ...s, retried: true } : s)
+      : steps.filter(s => s.journey !== name);
+    // A journey run again, not as a retry, starts its timing over in this same write, so a try
+    // that hasn't finished (or never will) is not shown with an earlier run's entries. A retry keeps them.
+    if (!(retry > 0)) delete facts[`${name} timing`];
+    if (!journeys.includes(name)) journeys.push(name);
+  });
 }
 
 /**
@@ -57,11 +143,12 @@ export function startJourney(name, retry = 0) {
  * every worker has finished.
  */
 export function failUnrecorded(name, step, detail) {
-  load();
-  if (journeyVerdict(name) === "FAIL") return;
-  current = name;
-  if (!journeys.includes(name)) journeys.push(name);
-  record(step, "FAIL", detail);
+  commit(() => {
+    if (journeyVerdict(name) === "FAIL") return false;
+    current = name;
+    if (!journeys.includes(name)) journeys.push(name);
+    record(step, "FAIL", detail);
+  });
 }
 
 /**
@@ -72,14 +159,14 @@ export function failUnrecorded(name, step, detail) {
  * finished, before it records the last try's own unrecorded failure.
  */
 export function failedTryUnrecorded(name, detail) {
-  load();
-  if (steps.some(s => s.journey === name && s.retried && s.status === "FAIL")) return;
-  current = name;
-  if (!journeys.includes(name)) journeys.push(name);
-  const entry = { journey: name, step: "The try finished without an error", status: "FAIL", detail, retried: true, at: new Date().toISOString() };
-  const firstRetry = steps.findIndex(s => s.journey === name && !s.retried);
-  if (firstRetry < 0) steps.push(entry); else steps.splice(firstRetry, 0, entry);
-  write();
+  commit(() => {
+    if (steps.some(s => s.journey === name && s.retried && s.status === "FAIL")) return false;
+    current = name;
+    if (!journeys.includes(name)) journeys.push(name);
+    const entry = { journey: name, step: "The try finished without an error", status: "FAIL", detail, retried: true, at: new Date().toISOString() };
+    const firstRetry = steps.findIndex(s => s.journey === name && !s.retried);
+    if (firstRetry < 0) steps.push(entry); else steps.splice(firstRetry, 0, entry);
+  });
 }
 
 /** The run's verdict and each journey's, as the report on disk has them. */
@@ -91,8 +178,9 @@ export function verdicts() {
 
 /** Records one step's result; the report is rewritten after every step so a crash still leaves it. */
 export function record(step, status, detail = "") {
-  steps.push({ journey: current, step, status, detail, at: new Date().toISOString() });
-  write();
+  commit(() => {
+    steps.push({ journey: current, step, status, detail, at: new Date().toISOString() });
+  });
 }
 
 /**
@@ -101,9 +189,9 @@ export function record(step, status, detail = "") {
  * order") rather than taking Buy and ship's "order".
  */
 export function note(key, value) {
-  load();
-  facts[key] = value;
-  write();
+  commit(() => {
+    facts[key] = value;
+  });
 }
 
 /**
@@ -115,16 +203,17 @@ export function note(key, value) {
  * off before its wrapper finished leaves no entry at all, rather than a zero. The README's "Proof"
  * section describes the shape.
  *
- * This write is extra to the journey's own, so it must never cost the report they built: it goes down
- * whole or not at all (see `replace`), and when it fails this copy reads the files back as they stand,
- * so the entry it could not publish is not held for a later write either.
+ * This write is extra to the journey's own, so it must never cost the report they built: the report
+ * and PROOF.md are published together from the report on disk, whole or not at all, and when that
+ * publication fails this copy reads the files back as they stand, so the entry it could not publish
+ * is not held for a later write either.
  */
 export function noteJourneyTiming(name, retry, entry) {
-  load();
-  const key = `${name} timing`;
-  const tries = retry > 0 && Array.isArray(facts[key]?.tries) ? facts[key].tries.filter(t => t.try !== retry + 1) : [];
-  facts[key] = { unit: "ms", tries: [...tries, { try: retry + 1, ...entry }] };
-  try { write(true); } catch (error) { load(); throw error; }
+  commit(() => {
+    const key = `${name} timing`;
+    const tries = retry > 0 && Array.isArray(facts[key]?.tries) ? facts[key].tries.filter(t => t.try !== retry + 1) : [];
+    facts[key] = { unit: "ms", tries: [...tries, { try: retry + 1, ...entry }] };
+  });
 }
 
 /**
@@ -162,13 +251,11 @@ export function journeyVerdict(name) {
 
 const cell = value => String(value).replaceAll("|", "\\|").replaceAll("\n", " ");
 
-/** Writes the report and PROOF.md; `whole` puts each down whole or not at all (the timing fact's write). */
-function write(whole = false) {
-  const put = whole ? replace : writeFileSync;
+/** Writes the report and PROOF.md from this snapshot. Each file is renamed into place, so a write that stops leaves the previous one. */
+function write() {
   const results = journeys.map(name => ({ name, verdict: journeyVerdict(name) }));
   const verdict = verdictOf(results.map(r => r.verdict));
   const report = { run: config.runId, mode: config.mode, store: config.store, ship: config.ship, verdict, journeys: results, facts, steps };
-  put(join(config.runDir, "report.json"), JSON.stringify(report, null, 2));
   const lines = [
     `# DinkusKit live test: ${verdict}`, "",
     `Run ${config.runId}, mode ${config.mode}, store ${config.store}.`, "",
@@ -182,21 +269,18 @@ function write(whole = false) {
     "", "## Facts", "",
     ...Object.entries(facts).map(([key, value]) => `- ${key}: ${Object(value) === value ? JSON.stringify(value) : value}`),
   ];
-  put(join(config.runDir, "PROOF.md"), lines.join("\n") + "\n");
-}
-
-/**
- * Writes a file whole or not at all: the text goes to `<file>.tmp` beside it, which is then renamed
- * over the file, so a disk that fills or a write that stops midway leaves the file as it was. The
- * temporary file is removed on failure as far as it can be; a worker killed mid-write can leave one.
- */
-function replace(file, text) {
-  const tmp = `${file}.tmp`;
+  const suffix = `${holderPid()}.tmp`;
+  const jsonTmp = `${reportFile}.${suffix}`;
+  const mdTmp = `${proofFile}.${suffix}`;
   try {
-    writeFileSync(tmp, text);
-    renameSync(tmp, file);
+    writeFileSync(jsonTmp, JSON.stringify(report, null, 2));
+    writeFileSync(mdTmp, lines.join("\n") + "\n");
+    renameSync(jsonTmp, reportFile);
+    waitUntilGone(globalThis.process?.env?.DINKUS_E2E_PROOF_SPLIT);
+    renameSync(mdTmp, proofFile);
   } catch (error) {
-    try { unlinkSync(tmp); } catch {}
+    try { unlinkSync(jsonTmp); } catch { /* the temporary report may already be the report */ }
+    try { unlinkSync(mdTmp); } catch { /* the temporary proof may already be the proof */ }
     throw error;
   }
 }

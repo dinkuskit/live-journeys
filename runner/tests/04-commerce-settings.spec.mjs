@@ -3,7 +3,7 @@ import {
   CHECKOUT_SETTINGS, CONNECTION, KEY_UNKNOWN, SETTINGS_UP_TO_DATE, STORE_KEY, commerceSettings, openCommercePage, readCommercePage,
 } from "../support/commerce-settings.mjs";
 import { config } from "../support/env.mjs";
-import { COMMERCE_CONNECT, connectPlugin, pressButton, recordPresses } from "../support/plugin-connect.mjs";
+import { APPROVE_LINK, COMMERCE_CONNECT, connectPlugin, pressButton, recordPresses } from "../support/plugin-connect.mjs";
 import { note } from "../support/proof.mjs";
 import { notePlugins, openAdmin } from "../support/store-admin.mjs";
 import { BETA_STORE } from "../support/store-updates.mjs";
@@ -139,8 +139,8 @@ test("Commerce settings", { tag: "@running" }, journey(async ({ page }) => {
   // Connect and Approve commerce change which DinkusKit.com store Commerce answers to.
   const mayConnect = config.store === BETA_STORE.store && config.siteId === BETA_STORE.siteId;
   const url = `${config.store}${plugin.page}`;
-  const connect = (started, allowed = mayConnect) => connectPlugin(page, {
-    texts: COMMERCE_CONNECT, started, mayConnect: allowed,
+  const connect = (started, allowed = mayConnect, attempt = null) => connectPlugin(page, {
+    texts: COMMERCE_CONNECT, started, mayConnect: allowed, attempt,
     open: async () => { await openCommercePage(page, url); },
     read: readCommercePage,
     landing: plugin.page,
@@ -181,7 +181,9 @@ test("Commerce settings", { tag: "@running" }, journey(async ({ page }) => {
     if (refused === KEY_UNKNOWN) {
       // DinkusKit.com stopped this key (Disconnect on Your Stores); Connect again gets Commerce a new one.
       await pressButton(page, "Connect again", "Commerce");
-      thisStore(await connect(true));
+      const approve = page.locator("main").getByRole("link", { name: APPROVE_LINK, exact: true }).first();
+      const attempt = await approve.count() ? await approve.getAttribute("href") : null;
+      thisStore(await connect(true, mayConnect, attempt));
       await openCommercePage(page, url);
       refused = await getCheckoutSettings(page);
     }
