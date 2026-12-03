@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { acquireFileLock, releaseFileLock } from "./file-lock.mjs";
 import { newPage, get } from "./browser.mjs";
 import { expect } from "@playwright/test";
 import { config } from "./env.mjs";
@@ -13,6 +15,42 @@ const CART_COOKIES = ["dk_cart", "dk_cart_count"];
 const HUMAN_WAIT_MS = 10 * 60 * 1000;
 // The Add to cart button findPhysicalProduct chose, when the page shows more than one.
 let productId = null;
+
+/** One checkout at a time for this browser profile. A lock whose owner has exited is taken over. */
+function acquireCheckout(lock) {
+  const held = acquireFileLock(lock, { waitMs: 50, timeoutMs: 10 * 60 * 1000 });
+  if (!held) throw new Error("Another checkout still holds this browser's cart.");
+  return held;
+}
+
+function releaseCheckout(held) {
+  releaseFileLock(held);
+}
+
+/**
+ * Runs `work` while this browser profile has no other checkout starting. The status read and the
+ * checkout that replaces it stay inside one hold, so two runners cannot both decide to start one.
+ */
+export async function beginOneCheckout(work) {
+  const held = acquireCheckout(join(config.profileDir, ".checkout.lock"));
+  try {
+    return await work();
+  } finally {
+    releaseCheckout(held);
+  }
+}
+
+/**
+ * What to do with the checkout Commerce reported for this browser. `keep` leaves the saved cart key
+ * in place: Commerce gave no answer, so the key may still belong to a pending checkout. `resume`
+ * returns to that checkout's Stripe session. `replace` starts a new checkout.
+ */
+export function checkoutResume(status) {
+  if (status?.unanswered) return { action: "keep" };
+  const resume = status?.checkout?.state === "pending" ? status.checkout.redirectUrl : null;
+  if (!resume || new URL(resume).hostname !== "checkout.stripe.com") return { action: "replace" };
+  return { action: "resume", url: resume };
+}
 
 /**
  * Buys one physical product as a guest, the way a shopper does: product page, Add to cart, /cart,
@@ -44,62 +82,64 @@ export async function openCheckout(page, { quantity = 1 } = {}) {
   const email = config.shopper.email || config.ownerEmail;
   if (!email) throw new Error("Set DINKUS_E2E_SHOPPER_EMAIL (or DINKUS_E2E_OWNER_EMAIL) for the checkout contact.");
 
-  let path = config.productPath || null;
-  let unitCents = null;
-  // Never two checkouts at once: a checkout an earlier run left pending in Commerce is paid on its
-  // own Stripe session instead of starting another.
-  const resumed = await resumeCheckout(page);
-  if (!resumed) {
-    // The saved profile keeps an earlier run's cart and checkout; a leftover checkout locks the cart, so
-    // the shopper starts a new cart, as one whose cookies were cleared does.
-    for (const name of CART_COOKIES) await page.context().clearCookies({ name });
-    path = config.productPath || await findPhysicalProduct(page);
+  // Never two checkouts at once. The read and the new checkout share one lock, and a checkout an
+  // earlier run left pending is paid on its own Stripe session instead of starting another.
+  return beginOneCheckout(async () => {
+    let path = config.productPath || null;
+    let unitCents = null;
+    const resumed = await resumeCheckout(page);
+    if (!resumed) {
+      // The saved profile keeps an earlier run's cart and checkout; a leftover checkout locks the cart, so
+      // the shopper starts a new cart, as one whose cookies were cleared does.
+      for (const name of CART_COOKIES) await page.context().clearCookies({ name });
+      path = config.productPath || await findPhysicalProduct(page);
 
-    await page.goto(new URL(path, config.store).href);
-    await orFail(page.locator(ADD_TO_CART).first().waitFor({ timeout: 15_000 }), async () =>
-      `${path} offers no Add to cart: ${await texts(page, ".product-detail__notice, [data-product-status]")}`);
-    const add = page.locator(productId ? `form[data-add-to-cart-form] [data-add-to-cart="${productId}"]` : ADD_TO_CART).first();
-    unitCents = await unitPrice(page, await add.getAttribute("data-add-to-cart"));
-    await add.click();
-    // The message beside the pressed button: a Shop list draws one beside each card's button.
-    const status = add.locator("xpath=ancestor::*[.//*[@data-add-to-cart-status]][1]").locator("[data-add-to-cart-status]");
-    await orFail(expect(status).toHaveText(ADDED, { timeout: 10_000 }), async () =>
-      `Add to cart failed: ${(await status.innerText({ timeout: 5_000 }).catch(() => "")).trim() || "no message beside the button"}`);
+      await page.goto(new URL(path, config.store).href);
+      await orFail(page.locator(ADD_TO_CART).first().waitFor({ timeout: 15_000 }), async () =>
+        `${path} offers no Add to cart: ${await texts(page, ".product-detail__notice, [data-product-status]")}`);
+      const add = page.locator(productId ? `form[data-add-to-cart-form] [data-add-to-cart="${productId}"]` : ADD_TO_CART).first();
+      unitCents = await unitPrice(page, await add.getAttribute("data-add-to-cart"));
+      await add.click();
+      // The message beside the pressed button: a Shop list draws one beside each card's button.
+      const status = add.locator("xpath=ancestor::*[.//*[@data-add-to-cart-status]][1]").locator("[data-add-to-cart-status]");
+      await orFail(expect(status).toHaveText(ADDED, { timeout: 10_000 }), async () =>
+        `Add to cart failed: ${(await status.innerText({ timeout: 5_000 }).catch(() => "")).trim() || "no message beside the button"}`);
 
-    // The server draws the cart from Commerce, so the page as loaded is the cart.
-    await page.goto(config.store + "/cart");
-    if (quantity !== 1) {
-      const field = page.locator("[data-guest-cart-qty]").first();
-      await orFail(field.waitFor({ timeout: 15_000 }), async () => `The cart shows no quantity box to change: ${await cartMessage(page)}`);
-      await field.fill(String(quantity));
-      // The line's Update button sends the new quantity, as a shopper presses it.
-      await page.locator("[data-guest-cart-update]").first().click();
-      await orFail(expect(page.locator("[data-guest-cart-qty]").first()).toHaveValue(String(quantity), { timeout: 10_000 }), async () =>
-        `The cart wouldn't keep quantity ${quantity}: ${await cartMessage(page)}`);
+      // The server draws the cart from Commerce, so the page as loaded is the cart.
+      await page.goto(config.store + "/cart");
+      if (quantity !== 1) {
+        const field = page.locator("[data-guest-cart-qty]").first();
+        await orFail(field.waitFor({ timeout: 15_000 }), async () => `The cart shows no quantity box to change: ${await cartMessage(page)}`);
+        await field.fill(String(quantity));
+        // The line's Update button sends the new quantity, as a shopper presses it.
+        await page.locator("[data-guest-cart-update]").first().click();
+        await orFail(expect(page.locator("[data-guest-cart-qty]").first()).toHaveValue(String(quantity), { timeout: 10_000 }), async () =>
+          `The cart wouldn't keep quantity ${quantity}: ${await cartMessage(page)}`);
+      }
+      // The cart's checkout is a link to /checkout, which asks for the contact and delivery address.
+      const proceed = page.locator("[data-guest-cart-proceed]");
+      await orFail(expect(proceed).toHaveAttribute("href", "/checkout", { timeout: 5_000 }), async () => `The cart never offered checkout: ${await cartMessage(page)}`);
+      await proceed.click();
+      await orFail(page.waitForURL(url => storeReturnPage(url.href, config.store) === "checkout page", { timeout: 30_000 }), async () =>
+        `The cart's checkout button didn't open the store's checkout page: ${await cartMessage(page)}`);
+      const checkout = page.locator("[data-guest-cart-checkout]");
+      await orFail(expect(checkout).toBeEnabled({ timeout: 15_000 }), async () => `The checkout page never offered checkout: ${await cartMessage(page)}`);
+      await orFail(page.locator("[data-guest-cart-delivery]").waitFor({ timeout: 5_000 }), async () =>
+        `The checkout page asks for no delivery address, so ${path} is not a physical product; set DINKUS_E2E_PRODUCT_PATH.`);
+      const { shopper } = config;
+      await page.locator("[data-guest-cart-email]").fill(email);
+      await page.locator("[data-guest-cart-delivery-name]").fill(shopper.name);
+      await page.locator("[data-guest-cart-delivery-line1]").fill(shopper.line1);
+      await page.locator("[data-guest-cart-delivery-city]").fill(shopper.city);
+      await page.locator("[data-guest-cart-delivery-region]").fill(shopper.region);
+      await page.locator("[data-guest-cart-delivery-postal-code]").fill(shopper.postalCode);
+      await page.locator("[data-guest-cart-delivery-country]").selectOption("US");
+      await checkout.click();
+      await orFail(page.waitForURL(url => url.hostname === "checkout.stripe.com", { timeout: 60_000 }), async () =>
+        `The store did not open Stripe Checkout: ${await cartMessage(page)}`);
     }
-    // The cart's checkout is a link to /checkout, which asks for the contact and delivery address.
-    const proceed = page.locator("[data-guest-cart-proceed]");
-    await orFail(expect(proceed).toHaveAttribute("href", "/checkout", { timeout: 5_000 }), async () => `The cart never offered checkout: ${await cartMessage(page)}`);
-    await proceed.click();
-    await orFail(page.waitForURL(url => storeReturnPage(url.href, config.store) === "checkout page", { timeout: 30_000 }), async () =>
-      `The cart's checkout button didn't open the store's checkout page: ${await cartMessage(page)}`);
-    const checkout = page.locator("[data-guest-cart-checkout]");
-    await orFail(expect(checkout).toBeEnabled({ timeout: 15_000 }), async () => `The checkout page never offered checkout: ${await cartMessage(page)}`);
-    await orFail(page.locator("[data-guest-cart-delivery]").waitFor({ timeout: 5_000 }), async () =>
-      `The checkout page asks for no delivery address, so ${path} is not a physical product; set DINKUS_E2E_PRODUCT_PATH.`);
-    const { shopper } = config;
-    await page.locator("[data-guest-cart-email]").fill(email);
-    await page.locator("[data-guest-cart-delivery-name]").fill(shopper.name);
-    await page.locator("[data-guest-cart-delivery-line1]").fill(shopper.line1);
-    await page.locator("[data-guest-cart-delivery-city]").fill(shopper.city);
-    await page.locator("[data-guest-cart-delivery-region]").fill(shopper.region);
-    await page.locator("[data-guest-cart-delivery-postal-code]").fill(shopper.postalCode);
-    await page.locator("[data-guest-cart-delivery-country]").selectOption("US");
-    await checkout.click();
-    await orFail(page.waitForURL(url => url.hostname === "checkout.stripe.com", { timeout: 60_000 }), async () =>
-      `The store did not open Stripe Checkout: ${await cartMessage(page)}`);
-  }
-  return { email, resumed, unitCents };
+    return { email, resumed, unitCents };
+  });
 }
 
 /** What one of a product costs a shopper, in cents, from the store's cart snapshot; null when unreadable. */
@@ -114,14 +154,17 @@ async function unitPrice(page, id) {
 /**
  * Goes back to the Stripe page of the checkout this browser left pending in Commerce, as a shopper
  * returning to it would. False, leaving the browser on the store's homepage, when there is none.
+ * When Commerce gives no answer, the saved cart key stays: throwing leaves that checkout in place.
  */
 export async function resumeCheckout(page) {
   // A store behind Cloudflare Access sends the browser to Access's login once the saved sign-in lapses.
   await openStorePage(page, config.store + "/");
-  const earlier = await readStatus(page);
-  const resume = earlier.checkout?.state === "pending" ? earlier.checkout.redirectUrl : null;
-  if (!resume || new URL(resume).hostname !== "checkout.stripe.com") return false;
-  await page.goto(resume);
+  const decision = checkoutResume(await readStatus(page));
+  if (decision.action === "keep") {
+    throw new Error("Commerce gave no answer for this browser's checkout, so its saved cart was left in place.");
+  }
+  if (decision.action !== "resume") return false;
+  await page.goto(decision.url);
   return true;
 }
 
@@ -256,6 +299,12 @@ export function requireTestMode(page) {
   if (!/\/cs_test_/.test(new URL(page.url()).pathname)) throw new Error("Stripe opened a session that is not in test mode; nothing was paid.");
 }
 
+/** Presses Pay only after the page is checked again, so a session that left test mode is not paid. */
+async function submitPayment(page, pay) {
+  requireTestMode(page);
+  await pay.click();
+}
+
 // Stripe's card fields, by the ids its Checkout page used and by the names and autofill hints its payment
 // form uses when it draws the payment methods in a frame of their own (as on 18 Nov 2026).
 const CARD = '#cardNumber, input[name="number"], input[autocomplete="cc-number"]';
@@ -311,7 +360,7 @@ async function fillCard(page, email, cardNumber) {
   if (saveInfo && await saveInfo.isChecked()) await saveInfo.uncheck();
   const pay = await payButton(page);
   if (!pay) throw new Error("Stripe's Checkout page showed no Pay button after the card was filled in.");
-  await pay.click();
+  await submitPayment(page, pay);
 }
 
 /** Stripe's Pay button, never "Pay securely with Link", in its page or a frame, or null. */
@@ -411,6 +460,7 @@ export async function stripeRefusal(page, says, { bankCheck = false } = {}) {
       await retype(await field(page, CVC), "123").catch(() => {});
       const pay = await payButton(page);
       if (pay) {
+        requireTestMode(page);
         await pay.click({ timeout: 5_000 }).catch(() => {});
         repressed += 1;
         pressed = Date.now();

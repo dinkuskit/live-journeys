@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { COMMERCE_CONNECT, SHIP_CONNECT, connectPlugin, emptyPasswordInput, nextConnect, pressSent, readConnect, recordPresses } from "../support/plugin-connect.mjs";
 import { shipStoreFromHref } from "../support/ship-settings.mjs";
 
@@ -78,10 +80,15 @@ test("Connect is pressed once, Approve follows only this run's Connect, and Chec
   // A Connect waiting from before the run is cancelled, never approved.
   assert.deepEqual(nextConnect(waiting, ["Check", "Cancel"], commerce), { action: "press", name: "Cancel" });
   assert.equal(nextConnect(waiting, ["Check"], commerce).action, "blocked");
-  assert.deepEqual(nextConnect(waiting, ["Check", "Cancel"], { ...commerce, started: true }), { action: "approve" });
-  assert.deepEqual(nextConnect(waiting, ["Check", "Cancel"], { ...commerce, started: true, approved: true }), { action: "press", name: "Check" });
+  const attempt = "https://dinkuskit.com/account/connect?connection_id=abc";
+  const same = { attempt, pendingAttempt: attempt };
+  assert.match(nextConnect(waiting, ["Check", "Cancel"], { ...commerce, started: true }).because, /cannot identify/);
+  assert.match(nextConnect(waiting, ["Check", "Cancel"], { ...commerce, started: true, attempt, pendingAttempt: "https://dinkuskit.com/account/connect?connection_id=other" }).because, /different approval/);
+  assert.equal(nextConnect(waiting, ["Check", "Cancel"], { ...commerce, started: true, attempt, pendingAttempt: "https://dinkuskit.com/account/connect?connection_id=other" }).action, "blocked");
+  assert.deepEqual(nextConnect(waiting, ["Check", "Cancel"], { ...commerce, started: true, ...same }), { action: "approve" });
+  assert.deepEqual(nextConnect(waiting, ["Check", "Cancel"], { ...commerce, started: true, approved: true, ...same }), { action: "press", name: "Check" });
   const still = readConnect(commercePage(["Approve at DinkusKit.com", PENDING, "Not approved yet.", "Approve at DinkusKit.com"]), COMMERCE_CONNECT);
-  assert.match(nextConnect(still, ["Check", "Cancel"], { ...commerce, started: true, approved: true, checks: 4 }).because, /after this run's Approve commerce: "Not approved yet\."/);
+  assert.match(nextConnect(still, ["Check", "Cancel"], { ...commerce, started: true, approved: true, checks: 4, ...same }).because, /after this run's Approve commerce: "Not approved yet\."/);
   const connected = readConnect(commercePage([`Connected to DinkusKit.com, store ${SITE}.`]), COMMERCE_CONNECT);
   assert.deepEqual(nextConnect(connected, ["Get checkout settings", "Connect again"], commerce), { action: "connected", siteId: SITE });
   assert.match(nextConnect(readConnect(commercePage([]), COMMERCE_CONNECT), [], commerce).because, /no connection to DinkusKit\.com and no Connect/);
@@ -111,6 +118,77 @@ test("a run that may not connect presses nothing on a plugin that isn't connecte
   await assert.rejects(connectPlugin(null, { texts: COMMERCE_CONNECT, read: async () => ({ reading: waiting, buttons: ["Check", "Cancel"] }) }), /only the beta store/);
   const connected = readConnect(commercePage([`Connected to DinkusKit.com, store ${SITE}.`]), COMMERCE_CONNECT);
   assert.deepEqual(await connectPlugin(null, { texts: COMMERCE_CONNECT, read: async () => ({ reading: connected, buttons: [] }) }), { siteId: SITE, connected: false });
+});
+
+test("an approval is followed only when it is the same link this run started", async () => {
+  const attempt = "https://dinkuskit.com/account/connect?connection_id=abc";
+  const other = "https://dinkuskit.com/account/connect?connection_id=other";
+  const waiting = readConnect(commercePage(["Approve at DinkusKit.com", PENDING]), COMMERCE_CONNECT);
+  let clicks = 0;
+  const pageFor = href => ({
+    locator() {
+      const link = {
+        first() { return link; },
+        async count() { return href ? 1 : 0; },
+        async getAttribute() { return href; },
+        async click() { clicks += 1; },
+      };
+      return { getByRole: () => link };
+    },
+  });
+  await assert.rejects(connectPlugin(pageFor(other), {
+    texts: COMMERCE_CONNECT,
+    started: true,
+    mayConnect: true,
+    attempt,
+    read: async () => ({ reading: waiting, buttons: ["Check", "Cancel"] }),
+  }), /different approval/);
+  assert.equal(clicks, 0);
+  await assert.rejects(connectPlugin(pageFor(null), {
+    texts: COMMERCE_CONNECT,
+    started: true,
+    mayConnect: true,
+    attempt: null,
+    read: async () => ({ reading: waiting, buttons: ["Check", "Cancel"] }),
+  }), /cannot identify/);
+  assert.equal(clicks, 0);
+});
+
+test("an approval link that changes after the identity check is not opened", async () => {
+  const attempt = "https://dinkuskit.com/account/connect?connection_id=abc";
+  const other = "https://dinkuskit.com/account/connect?connection_id=other";
+  const waiting = readConnect(commercePage(["Approve at DinkusKit.com", PENDING]), COMMERCE_CONNECT);
+  let clicks = 0;
+  let reads = 0;
+  const page = {
+    locator() {
+      const link = {
+        first() { return link; },
+        async count() { return 1; },
+        async getAttribute() {
+          reads += 1;
+          return reads >= 3 ? other : attempt;
+        },
+        async click() { clicks += 1; },
+      };
+      return { getByRole: () => link };
+    },
+    context() {
+      return { waitForEvent: () => Promise.resolve(null) };
+    },
+  };
+  const connect = process.env.DINKUS_GUARD_BASE
+    ? (await import(pathToFileURL(join(process.env.DINKUS_GUARD_BASE, "plugin-connect.mjs")).href)).connectPlugin
+    : connectPlugin;
+  await assert.rejects(connect(page, {
+    texts: COMMERCE_CONNECT,
+    started: true,
+    mayConnect: true,
+    attempt,
+    read: async () => ({ reading: waiting, buttons: ["Check", "Cancel"] }),
+  }), /changed before approval/);
+  assert.equal(clicks, 0);
+  assert.ok(reads >= 3);
 });
 
 test("a press or settings save counts as sent, and a plugin page's own load does not", () => {

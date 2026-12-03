@@ -3,6 +3,16 @@ import { Script, createContext } from "node:vm";
 
 export const stepsSource = readFileSync(new URL("../../support/steps.mjs", import.meta.url), "utf8");
 export const proofSource = readFileSync(new URL("../../support/proof.mjs", import.meta.url), "utf8");
+const fileLockSource = readFileSync(new URL("../../support/file-lock.mjs", import.meta.url), "utf8");
+
+function stripModule(source) {
+  return source.replace(/^import .*$/gm, "").replace(/^export /gm, "");
+}
+
+/** The module text plus the file lock it calls, with imports removed so a test can supply the disk. */
+export function withFileLock(source) {
+  return `${stripModule(fileLockSource)}\n${stripModule(source)}`;
+}
 
 /**
  * Evaluates the actual proof module from proof.mjs with its imports replaced by `bindings` (the file
@@ -10,7 +20,7 @@ export const proofSource = readFileSync(new URL("../../support/proof.mjs", impor
  * a write. A fresh copy each time, which loads the report from disk as a new worker's copy does.
  */
 export function loadProof(bindings, source = proofSource) {
-  const stripped = source.replace(/^import .*$/gm, "").replace(/^export /gm, "");
+  const stripped = withFileLock(source);
   if (!/^function noteJourneyTiming\(/m.test(stripped)) throw new Error("noteJourneyTiming not found");
   const names = "startJourney, record, note, noteJourneyTiming, verdicts, attemptVerdict, journeyVerdict";
   return new Script(`${stripped}\n({ ${names} });`).runInContext(createContext(bindings));

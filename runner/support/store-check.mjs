@@ -97,9 +97,13 @@ export const shopCards = page => page.locator("[data-commerce-catalog] [data-com
 export async function unreadableShop(shopper) {
   const catalog = shopper.locator("[data-commerce-catalog]");
   if (!await catalog.count()) return "the homepage has no Shop list";
-  if (await catalog.locator("[data-commerce-product], [data-commerce-empty]").count()) return "";
+  const products = await catalog.locator("[data-commerce-product]").count();
+  const empty = await catalog.locator("[data-commerce-empty]").count();
   const said = await text(catalog.locator('[role="alert"]'));
-  return said ? `the Shop list says "${said}"` : "the Shop list shows neither products nor that it has none";
+  // An alert with no product cards was not a list we read, even when an empty marker sits beside it.
+  if (said && !products) return `the Shop list says "${said}"`;
+  if (products || empty) return "";
+  return "the Shop list shows neither products nor that it has none";
 }
 export const categoryCards = page => page.locator("main").locator("[data-commerce-product], [data-merch-item]");
 
@@ -187,7 +191,7 @@ export async function storeShows(shopper, state, { opened = null } = {}) {
   const { id, name, cents, hasPhoto, photoHash, productPath, categoryPath } = state;
   const checks = [await catchUp(shopper, "/", async response => {
     if (response.status() !== 200) return [`the homepage answered HTTP ${response.status()}`];
-    const card = await findCard(shopCards(shopper), { id, name });
+    const card = await findCard(shopCards(shopper), { id: state.id, name });
     const unreadable = card ? "" : await unreadableShop(shopper);
     if (unreadable) return [unreadable];
     // A product shown without its own ID still tells the journey which ID the Shop list gave it.
