@@ -18,15 +18,19 @@ async function contextRoute() {
   onExtraStoreAttempt(context, (url, status) => extra.push([url, status]));
   await filterPage({ context: () => context, on: () => {} }, settings);
   let lastRequest;
-  const answer = async (url, method = "GET", requestHeaders = {}, { fetch: fetcher, navigation = false } = {}) => {
+  const answer = async (url, method = "GET", requestHeaders = {}, { fetch: fetcher, navigation = false, hold = null } = {}) => {
     const outcome = {};
+    let held = false;
     lastRequest = {
       url: () => url,
       method: () => method,
       frame: () => null,
       headers: () => requestHeaders,
       isNavigationRequest: () => navigation,
-      headerValue: async name => requestHeaders[name] ?? null,
+      headerValue: async name => {
+        if (hold && !held) { held = true; await hold; }
+        return requestHeaders[name] ?? null;
+      },
       timing: () => ({ startTime: Date.now(), responseStart: -1 }),
     };
     await handler({
@@ -44,7 +48,7 @@ async function contextRoute() {
       url: () => url,
       status: () => status,
       headers: () => headers,
-      body: async () => body,
+      body: async () => typeof body === "function" ? body() : body,
       request: () => request ?? {
         method: () => "GET",
         headerValue: async name => requestHeaders[name] ?? null,
@@ -157,4 +161,108 @@ test("ETag fetch timeouts, allowed redirects and unreadable bodies report one ex
     fetch: async () => ({ status: () => 503, headers: () => ({}), body: async () => { throw new Error("socket reset"); }, dispose: async () => {} }),
   }), { fallback: true });
   assert.deepEqual(extra, [[image, 503]]);
+});
+
+test("a redirect fences an older pending write so it cannot repopulate the URL", async () => {
+  const { answer, loaded } = await contextRoute();
+  const image = settings.store + "/_image?href=redirect-fence.png&w=640";
+  const cacheable = { "cache-control": "public, max-age=0, must-revalidate", etag: 'W/"late"', "content-type": "image/webp" };
+  await loaded(image, cacheable, { body: Buffer.from("first") });
+  let releaseFetch;
+  let entered;
+  const fetching = new Promise(resolve => { entered = resolve; });
+  const revalidating = answer(image, "GET", {}, {
+    fetch: async () => {
+      entered();
+      await new Promise(resolve => { releaseFetch = resolve; });
+      return { status: () => 302, headers: () => ({ location: settings.accessOrigins[0] + "/cdn-cgi/access/login" }), dispose: async () => {} };
+    },
+  });
+  await fetching;
+  let releaseBody;
+  let reading;
+  const started = new Promise(resolve => { reading = resolve; });
+  const pending = loaded(image, cacheable, {
+    body: () => { reading(); return new Promise(resolve => { releaseBody = () => resolve(Buffer.from("late")); }); },
+  });
+  await started;
+  releaseFetch();
+  assert.deepEqual(await revalidating, { fallback: true });
+  releaseBody();
+  await pending;
+  let fetched = false;
+  const next = await answer(image, "GET", {}, {
+    fetch: async () => { fetched = true; return { status: () => 304, headers: () => ({}), dispose: async () => {} }; },
+  });
+  assert.equal(fetched, false);
+  assert.equal(next.fallback, true);
+});
+
+test("a 304 no-store drops the copy and advertises no-store on the fulfilled response", async () => {
+  const { answer, loaded } = await contextRoute();
+  const image = settings.store + "/_image?href=nostore.png&w=640";
+  const cacheable = { "cache-control": "public, max-age=0, must-revalidate", etag: 'W/"v1"', "content-type": "image/webp" };
+  await loaded(image, cacheable, { body: Buffer.from("webp-v1") });
+  const hit = await answer(image, "GET", {}, {
+    fetch: async () => ({ status: () => 304, headers: () => ({ etag: 'W/"v1"', "cache-control": "no-store" }), dispose: async () => {} }),
+  });
+  assert.equal(hit.fulfilled.status, 200);
+  assert.equal(hit.fulfilled.body.toString(), "webp-v1");
+  assert.equal(hit.fulfilled.headers["cache-control"], "no-store");
+  assert.equal(hit.fulfilled.headers.etag, 'W/"v1"');
+  const again = await answer(image, "GET", {}, { fetch: async () => { throw new Error("stored after no-store"); } });
+  assert.deepEqual(again, { fallback: true });
+});
+
+test("a 304 no-store does not evict a fresher copy stored while that revalidation was in flight", async () => {
+  const { answer, loaded } = await contextRoute();
+  const image = settings.store + "/_image?href=nostore-race.png&w=640";
+  const cacheable = etag => ({ "cache-control": "public, max-age=0, must-revalidate", etag, "content-type": "image/webp" });
+  await loaded(image, cacheable('W/"v1"'), { body: Buffer.from("v1") });
+  let release;
+  let entered;
+  const fetching = new Promise(resolve => { entered = resolve; });
+  const pending = answer(image, "GET", {}, {
+    fetch: async () => {
+      entered();
+      await new Promise(resolve => { release = resolve; });
+      return { status: () => 304, headers: () => ({ etag: 'W/"v1"', "cache-control": "no-store" }), dispose: async () => {} };
+    },
+  });
+  await fetching;
+  await loaded(image, cacheable('W/"v2"'), { body: Buffer.from("v2") });
+  release();
+  const hit = await pending;
+  assert.equal(hit.fulfilled.headers["cache-control"], "no-store");
+  let validator;
+  const after = await answer(image, "GET", {}, {
+    fetch: async options => {
+      validator = options.headers["if-none-match"];
+      return { status: () => 304, headers: () => ({}), dispose: async () => {} };
+    },
+  });
+  assert.equal(validator, 'W/"v2"');
+  assert.equal(after.fulfilled.body.toString(), "v2");
+});
+
+test("rejecting an etag copy for no-cache does not evict a fresher replacement", async () => {
+  const { answer, loaded } = await contextRoute();
+  const image = settings.store + "/_image?href=nocache-race.png&w=640";
+  const cacheable = etag => ({ "cache-control": "public, max-age=0, must-revalidate", etag, "content-type": "image/webp" });
+  let release;
+  const hold = new Promise(resolve => { release = resolve; });
+  await loaded(image, cacheable('W/"v1"'), { body: Buffer.from("v1") });
+  const rejecting = answer(image, "GET", { "cache-control": "no-cache" }, { hold, fetch: async () => { throw new Error("unexpected"); } });
+  await loaded(image, cacheable('W/"v2"'), { body: Buffer.from("v2") });
+  release();
+  assert.deepEqual(await rejecting, { fallback: true });
+  let validator;
+  const after = await answer(image, "GET", {}, {
+    fetch: async options => {
+      validator = options.headers["if-none-match"];
+      return { status: () => 304, headers: () => ({}), dispose: async () => {} };
+    },
+  });
+  assert.equal(validator, 'W/"v2"');
+  assert.equal(after.fulfilled.body.toString(), "v2");
 });

@@ -69,8 +69,10 @@ export function acceptsAsks(text) {
  * plus this ask's agreement and the publisher's signed records it was shown. EmDash asks one thing at
  * a time (new permissions, then public routes, then agent tools), so a run sends this, reads the next
  * refusal and agrees again. Null when it's an ask the run never agrees to (signed records it wasn't
- * shown, or records that changed between two asks), when EmDash didn't send the records, or when it
- * asks again for what `consent` already agreed to, so the run stops instead of going round.
+ * shown, or records that changed between two asks), when EmDash didn't send the records, when it
+ * asks again for what `consent` already agreed to, or when the same signed records would replace an
+ * agreement already recorded (a different public-route list, for example). That last case is what
+ * would otherwise cycle forever while both record ids stay fixed, so the run stops instead of going round.
  */
 export function agreeTo(body, consent = {}) {
   const { code, details } = body?.error ?? {};
@@ -80,6 +82,11 @@ export function agreeTo(body, consent = {}) {
   if (consent.acknowledgedProfileCid && (consent.acknowledgedProfileCid !== profileCid || consent.acknowledgedReleaseCid !== releaseCid)) return null;
   const next = { ...consent, ...agreement, acknowledgedProfileCid: profileCid, acknowledgedReleaseCid: releaseCid };
   if (JSON.stringify(next) === JSON.stringify(consent)) return null;
+  if (consent.acknowledgedProfileCid === profileCid && consent.acknowledgedReleaseCid === releaseCid) {
+    for (const key of Object.keys(consent)) {
+      if (JSON.stringify(next[key]) !== JSON.stringify(consent[key])) return null;
+    }
+  }
   return next;
 }
 

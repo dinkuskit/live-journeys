@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { requestPolicy, filterPage, filteredGet } from "../support/request-policy.mjs";
+import { requestPolicy, filterPage, filteredGet, wasReplayed } from "../support/request-policy.mjs";
 
 const settings = { store: "https://e2e.sm0ky.dev", accessOrigins: ["https://store-team.cloudflareaccess.com"] };
 const policy = requestPolicy(settings);
@@ -143,10 +143,14 @@ async function contextRoute() {
     route: async (_, fn) => { handler = fn; }, routeWebSocket: async () => {}, on: (event, fn) => { if (event === "response") listener = fn; } };
   await filterPage({ context: () => context, on: () => {} }, settings);
   let lastRequest;
-  const answer = async (url, method = "GET", requestHeaders = {}) => {
+  const answer = async (url, method = "GET", requestHeaders = {}, { hold = null } = {}) => {
     const outcome = {};
+    let held = false;
     lastRequest = { url: () => url, method: () => method, frame: () => null, headers: () => ({}),
-      headerValue: async name => requestHeaders[name] ?? null, timing: () => ({ startTime: Date.now(), responseStart: -1 }) };
+      headerValue: async name => {
+        if (hold && !held) { held = true; await hold; }
+        return requestHeaders[name] ?? null;
+      }, timing: () => ({ startTime: Date.now(), responseStart: -1 }) };
     await handler({
       request: () => lastRequest,
       fulfill: async value => { outcome.fulfilled = value; },
@@ -158,12 +162,12 @@ async function contextRoute() {
   const loaded = (url, headers, { status = 200, body = Buffer.from("synthetic"), requestHeaders = {}, request, responseStart = -1 } = {}) => {
     const sent = Date.now();
     return listener({
-      url: () => url, status: () => status, headers: () => headers, body: async () => body,
+      url: () => url, status: () => status, headers: () => headers, body: async () => typeof body === "function" ? body() : body,
       request: () => request ?? { method: () => "GET", headerValue: async name => requestHeaders[name] ?? null,
         timing: () => ({ startTime: sent, responseStart }) },
     });
   };
-  return { answer, loaded, lastRequest: () => lastRequest };
+  return { answer, loaded, listener, lastRequest: () => lastRequest };
 }
 
 const immutable = { "cache-control": "public, max-age=31536000, immutable" };
@@ -320,6 +324,61 @@ test("a replayed answer never makes its copy last longer", async () => {
   } finally {
     Date.now = now;
   }
+});
+
+test("URL generations stay bounded with the copy cap, so a late write cannot repopulate after eviction", async () => {
+  const { answer, listener } = await contextRoute();
+  const file = n => `${settings.store}/_astro/cap-${n}.synthetic.js`;
+  let release;
+  let reading;
+  const started = new Promise(resolve => { reading = resolve; });
+  const pending = listener({
+    url: () => file(0), status: () => 200, headers: () => immutable,
+    body: async () => { reading(); return new Promise(resolve => { release = () => resolve(Buffer.from("late")); }); },
+    request: () => ({ method: () => "GET", headerValue: async () => null, timing: () => ({ startTime: Date.now(), responseStart: -1 }) }),
+  });
+  await started;
+  for (let n = 1; n <= 256; n += 1) {
+    await listener({
+      url: () => file(n), status: () => 200, headers: () => immutable, body: async () => Buffer.from("kept"),
+      request: () => ({ method: () => "GET", headerValue: async () => null, timing: () => ({ startTime: Date.now(), responseStart: -1 }) }),
+    });
+  }
+  release();
+  await pending;
+  assert.equal((await answer(file(0))).fallback, true);
+  assert.equal((await answer(file(256))).fulfilled.status, 200);
+  assert.equal((await answer(file(1))).fulfilled.status, 200);
+});
+
+test("rejecting a stale immutable copy does not evict the fresher replacement", async () => {
+  const { answer, loaded } = await contextRoute();
+  const script = settings.store + "/_astro/replace-race.synthetic.js";
+  let release;
+  const hold = new Promise(resolve => { release = resolve; });
+  await loaded(script, { "cache-control": "max-age=60, immutable" }, { body: Buffer.from("old") });
+  const rejecting = answer(script, "GET", { "cache-control": "max-age=0" }, { hold });
+  await loaded(script, immutable, { body: Buffer.from("fresh") });
+  release();
+  assert.deepEqual(await rejecting, { fallback: true });
+  assert.equal((await answer(script)).fulfilled.body.toString(), "fresh");
+});
+
+test("an immutable replay honors an explicit matching If-None-Match", async () => {
+  const { answer, loaded, lastRequest } = await contextRoute();
+  const script = settings.store + "/_astro/validator.synthetic.js";
+  await loaded(script, { ...immutable, etag: '"abc123"', "content-type": "text/javascript" }, { body: Buffer.from("body") });
+  const hit = await answer(script, "GET", { "if-none-match": '"abc123"' });
+  assert.equal(hit.fulfilled.status, 304);
+  assert.equal(hit.fulfilled.body.length, 0);
+  assert.equal(hit.fulfilled.headers.etag, '"abc123"');
+  assert.equal(wasReplayed(lastRequest()), true);
+  assert.equal((await answer(script, "GET", { "if-none-match": 'W/"abc123"' })).fulfilled.status, 304);
+  assert.equal((await answer(script, "GET", { "if-none-match": '"other", "abc123"' })).fulfilled.status, 304);
+  const miss = await answer(script, "GET", { "if-none-match": '"other"' });
+  assert.equal(miss.fulfilled.status, 200);
+  assert.equal(miss.fulfilled.body.toString(), "body");
+  assert.equal((await answer(script, "GET", { "if-none-match": "*" })).fulfilled.status, 304);
 });
 
 test("quoted Cache-Control numbers count", async () => {

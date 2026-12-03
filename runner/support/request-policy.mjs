@@ -125,7 +125,30 @@ const keptHeaders = headers => Object.fromEntries(Object.entries(headers).filter
  */
 function storeCopies(context, policy) {
   const copies = new Map();
+  // Generation of the write allowed to fill each URL. It shares the copy cap: eviction drops that
+  // URL's generation, and a generation stays only while its copy is stored or its write is in flight.
   const newest = new Map();
+  const beginTurn = url => {
+    const turn = {};
+    copies.delete(url);
+    newest.delete(url);
+    newest.set(url, turn);
+    while (newest.size > MAX_COPIES) {
+      const oldest = newest.keys().next().value;
+      if (oldest === url) break;
+      newest.delete(oldest);
+    }
+    return turn;
+  };
+  const endTurn = (url, turn) => {
+    if (newest.get(url) === turn && !copies.has(url)) newest.delete(url);
+  };
+  // Reject only the copy this request inspected. A newer entry stored while it waited stays.
+  const dropIfCurrent = (url, copy) => {
+    if (copies.get(url) !== copy) return;
+    copies.delete(url);
+    newest.delete(url);
+  };
   async function remember(turn, url, request, headers, readBody, received, timing) {
     const sent = cacheDirectives(headers["cache-control"]);
     if (sent.has("no-store")) return;
@@ -142,7 +165,11 @@ function storeCopies(context, policy) {
     const chosenBy = await Promise.all(vary.map(async name => [name, await request.headerValue(name)]));
     const body = await readBody();
     if (newest.get(url) !== turn) return;
-    if (!copies.has(url) && copies.size >= MAX_COPIES) copies.delete(copies.keys().next().value);
+    while (!copies.has(url) && copies.size >= MAX_COPIES) {
+      const evicted = copies.keys().next().value;
+      copies.delete(evicted);
+      newest.delete(evicted);
+    }
     const answer = { status: 200, headers: keptHeaders(headers), body };
     copies.set(url, immutable ? { kind: "immutable", received, age, lifetime, chosenBy, answer } : { kind: "etag", etag, chosenBy, answer });
   }
@@ -154,11 +181,13 @@ function storeCopies(context, policy) {
       if (fulfilled.has(response.request()) || !policy.isStore(url) || response.request().method() !== "GET") return;
       // Any store answer from the network takes the old copy's place, whether or not it is kept, and only
       // the newest one can become the copy, however long an older one's body takes to arrive.
-      const turn = {};
-      copies.delete(url);
-      newest.set(url, turn);
-      if (response.status() !== 200) return;
-      await remember(turn, url, response.request(), response.headers(), () => response.body(), received, response.request().timing());
+      const turn = beginTurn(url);
+      try {
+        if (response.status() !== 200) return;
+        await remember(turn, url, response.request(), response.headers(), () => response.body(), received, response.request().timing());
+      } finally {
+        endTurn(url, turn);
+      }
     } catch {} // The page closed before the body arrived, say; the next load fetches the file again.
   });
   return {
@@ -171,17 +200,23 @@ function storeCopies(context, policy) {
       if (copy.kind === "immutable") {
         const age = copy.age + (Date.now() - copy.received) / 1000;
         if (!(copy.lifetime > age) || await asksAgain(request, age, copy.lifetime - age)) {
-          copies.delete(url);
+          dropIfCurrent(url, copy);
           return route.fallback();
         }
         for (const [name, value] of copy.chosenBy) if (await request.headerValue(name) !== value) return route.fallback();
+        const inm = await request.headerValue("if-none-match");
+        if (copies.get(url) !== copy) return route.fallback();
         replayed.add(request);
         fulfilled.add(request);
+        // The page named this copy's validator, so it already has the body.
+        if (matchesIfNoneMatch(inm, storedHeader(copy.answer.headers, "etag"))) {
+          return route.fulfill({ status: 304, headers: copy.answer.headers, body: Buffer.alloc(0) });
+        }
         return route.fulfill(copy.answer);
       }
       if (typeof route.fetch !== "function" || request.isNavigationRequest?.()) return route.fallback();
       if (await bypassesConditional(request)) {
-        copies.delete(url);
+        dropIfCurrent(url, copy);
         return route.fallback();
       }
       for (const name of ["if-none-match", "if-modified-since", "range"]) {
@@ -201,14 +236,21 @@ function storeCopies(context, policy) {
       const status = check.status();
       const checkHeaders = check.headers();
       if (status === 304) {
-        if (cacheDirectives(checkHeaders["cache-control"]).has("no-store")) copies.delete(url);
-        else if (checkHeaders.etag) copy.etag = checkHeaders.etag;
+        const revoked = cacheDirectives(checkHeaders["cache-control"]).has("no-store");
+        let answer = copy.answer;
+        if (revoked) {
+          // The revalidated representation must not stay stored, and the bytes we hand back have to say so.
+          // A copy stored for this URL while the check was in flight is a newer representation and stays.
+          if (copies.get(url) === copy) beginTurn(url);
+          answer = { ...copy.answer, headers: { ...copy.answer.headers, "cache-control": checkHeaders["cache-control"] } };
+        } else if (checkHeaders.etag && copies.get(url) === copy) copy.etag = checkHeaders.etag;
         await check.dispose();
         fulfilled.add(request);
-        return route.fulfill(copy.answer).catch(() => {});
+        return route.fulfill(answer).catch(() => {});
       }
       if ([301, 302, 303, 307, 308].includes(status) && checkHeaders.location) {
-        copies.delete(url);
+        // Bump the generation before yielding, so a write already in flight cannot fill the URL again.
+        beginTurn(url);
         let allowed = false;
         try { allowed = policy.allows(new URL(checkHeaders.location, url).href); } catch {}
         await check.dispose();
@@ -216,19 +258,19 @@ function storeCopies(context, policy) {
         countFallback(status);
         return route.fallback().catch(() => {});
       }
-      const turn = {};
-      copies.delete(url);
-      newest.set(url, turn);
+      const turn = beginTurn(url);
       let body;
       try {
         body = await check.body();
       } catch {
+        endTurn(url, turn);
         await check.dispose().catch(() => {});
         countFallback(status);
         return route.fallback().catch(() => {});
       }
       await check.dispose();
       if (status === 200) await remember(turn, url, request, checkHeaders, async () => body, Date.now(), null);
+      endTurn(url, turn);
       fulfilled.add(request);
       return route.fulfill({ status, headers: keptHeaders(checkHeaders), body }).catch(() => {});
     },
@@ -242,6 +284,26 @@ function storeCopies(context, policy) {
 function ageOnArrival(headers, received, timing) {
   const travel = Math.max(0, timing?.responseStart ?? 0) / 1000;
   return Math.max(0, (Number(headers.age) || 0) + travel, (received - Date.parse(headers.date)) / 1000 || 0);
+}
+
+function storedHeader(headers, name) {
+  const key = Object.keys(headers ?? {}).find(item => item.toLowerCase() === name);
+  return key ? headers[key] : "";
+}
+
+/** Whether `If-None-Match` matches a stored validator. Comparison is weak, and `*` matches the copy. */
+function matchesIfNoneMatch(header, etag) {
+  if (header == null) return false;
+  const asked = String(header).trim();
+  if (!asked) return false;
+  if (asked === "*") return true;
+  if (!etag) return false;
+  const tag = value => value.trim().replace(/^W\//i, "");
+  const current = tag(String(etag));
+  return asked.split(",").some(part => {
+    const next = tag(part);
+    return next !== "" && next === current;
+  });
 }
 
 function cacheDirectives(value) {

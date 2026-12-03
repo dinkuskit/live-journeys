@@ -70,14 +70,16 @@ export function readStatusText(text) {
  * approved. Never Reconnect or Sign in again (both start a new connect), Check connection on a
  * connection this run didn't make, Deny, Set up or resume Stripe, or any other control, so the beta
  * store keeps its DinkusKit.com account and Stripe TEST account.
- * `approved` means DinkusKit's Approve payments was already pressed this run. `storeKeyRead` means the
- * page is Payments 0.3.0 or later, which checks with the Store key each time it opens: there a page that
- * shows only its last check, or offers Sign in again, hasn't checked. A page that asks to paste the store
- * key hasn't either, whatever its version. From Payments' Connect release a page that says to select
- * Connect again has no key of its own yet, or one DinkusKit.com no longer knows: Connect again is pressed
- * then, once, and approved like a first Connect, since that is how the plugin gets its key.
+ * `approved` means DinkusKit's Approve payments was already pressed this run. It is not a record that
+ * Connect again was pressed: that is `connectAgain`, or `reading.connectAgain` after this run's own press.
+ * `storeKeyRead` means the page is Payments 0.3.0 or later, which checks with the Store key each time it
+ * opens: there a page that shows only its last check, or offers Sign in again, hasn't checked. A page that
+ * asks to paste the store key hasn't either, whatever its version. From Payments' Connect release a page
+ * that says to select Connect again has no key of its own yet, or one DinkusKit.com no longer knows:
+ * Connect again is pressed then, once, and approved like a first Connect, since that is how the plugin gets its key.
  */
-export function nextPress(reading, controls, { approved = false, storeKeyRead = false } = {}) {
+export function nextPress(reading, controls, { approved = false, storeKeyRead = false, connectAgain = false } = {}) {
+  const connectAgainPressed = connectAgain || reading?.connectAgain === true;
   const buttons = controls?.buttons ?? [];
   const links = controls?.links ?? [];
   if (reading?.asksForStoreKey) {
@@ -90,7 +92,7 @@ export function nextPress(reading, controls, { approved = false, storeKeyRead = 
     return { action: "blocked", because: "Payments status says to connect the Commerce plugin first. Commerce's Connect registers the store at DinkusKit.com, then Payments can connect." };
   }
   if (reading?.asksToConnectAgain) {
-    if (approved) return { action: "blocked", because: "Payments status still asks to select Connect again after this run's Approve payments, so the plugin has no store key from DinkusKit.com." };
+    if (connectAgainPressed) return { action: "blocked", because: "Payments status still asks to select Connect again after this run pressed Connect again, so the plugin has no store key from DinkusKit.com." };
     return buttons.includes("Connect again")
       ? { action: "press", name: "Connect again" }
       : { action: "blocked", because: "Payments status says to select Connect again, but it has no Connect again button." };
@@ -157,14 +159,44 @@ export async function openPaymentsStatus(page, url) {
   if (await failed.isVisible()) await failClosed(page, `Payments status didn't open. ${await page.locator("main").innerText()}`);
 }
 
-/** The open page's reading and the button and link labels in main. Blanks the page if a secret is visible. */
+// Presses this run has finished on a page. Connect again is one of them; approval text is not.
+const pressed = new WeakMap();
+
+function notePressed(page, name) {
+  const names = pressed.get(page) ?? new Set();
+  names.add(name);
+  pressed.set(page, names);
+}
+
+/** The open page's reading and the button and link labels in main, from one pass over that main. Blanks the page if a secret is visible. */
 export async function readPaymentsScreen(page) {
-  const main = page.locator("main");
-  const text = await main.innerText();
-  if (showsSecret(text)) await failClosed(page, "Payments status showed a store key or session secret. It was not kept.");
-  const buttons = (await main.getByRole("button").allInnerTexts()).map(label => label.trim()).filter(Boolean);
-  const links = (await main.getByRole("link").allInnerTexts()).map(label => label.replace(/\s+/g, " ").trim()).filter(Boolean);
-  return { reading: readStatusText(text), controls: { buttons, links } };
+  const observed = await page.locator("main").evaluate(root => {
+    const hidden = el => {
+      for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+        if (node.getAttribute("hidden") != null || node.getAttribute("aria-hidden") === "true") return true;
+        const style = node.ownerDocument?.defaultView?.getComputedStyle?.(node);
+        if (style && (style.display === "none" || style.visibility === "hidden")) return true;
+      }
+      return false;
+    };
+    const label = (el, link) => {
+      const value = el.innerText ?? "";
+      return link ? value.replace(/\s+/g, " ").trim() : value.trim();
+    };
+    const listed = (selector, link) => [...root.querySelectorAll(selector)].filter(el => !hidden(el)).map(el => label(el, link)).filter(Boolean);
+    return {
+      text: root.innerText ?? "",
+      buttons: listed("button, [role='button']", false),
+      links: listed("a[href], [role='link']", true),
+    };
+  });
+  if (typeof observed?.text !== "string" || !Array.isArray(observed.buttons) || !Array.isArray(observed.links)) {
+    throw new Error("Payments status text and controls were not read from the same screen.");
+  }
+  if (showsSecret(observed.text)) await failClosed(page, "Payments status showed a store key or session secret. It was not kept.");
+  const reading = readStatusText(observed.text);
+  if (pressed.get(page)?.has("Connect again")) reading.connectAgain = true;
+  return { reading, controls: { buttons: observed.buttons, links: observed.links } };
 }
 
 /** Presses one connect button. Any other name is refused. */
@@ -172,6 +204,7 @@ export async function pressNamed(page, name) {
   if (!PRESSABLE.includes(name)) throw new Error("That control is not part of the Payments status connect path.");
   // The loop opens the page again right after, which would cut off a press still on its way.
   await pressAndAwait(page, page.locator("main").getByRole("button", { name, exact: true }), name, "Payments");
+  notePressed(page, name);
 }
 
 /** The Authorize link's address, when it is DinkusKit's connect page and nothing else. */

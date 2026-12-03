@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { authorizeHref, nextPress, readStatusText, readsWithStoreKey, redact, showsSecret } from "../support/payments-status.mjs";
+import { authorizeHref, nextPress, pressNamed, readPaymentsScreen, readStatusText, readsWithStoreKey, redact, showsSecret } from "../support/payments-status.mjs";
 
 const store = "https://store.example";
 const account = "https://dinkuskit.com";
@@ -91,7 +91,7 @@ test("from Payments' Connect release a missing or refused key gets Connect again
     assert.equal(reading.asksForStoreKey, false, text);
     assert.equal(reading.asksToConnectAgain, true, text);
     assert.deepEqual(nextPress(reading, { buttons: ["Connect again"], links: [] }, { storeKeyRead: true }), { action: "press", name: "Connect again" });
-    assert.match(nextPress(reading, { buttons: ["Connect again"], links: [] }, { storeKeyRead: true, approved: true }).because, /after this run's Approve payments/);
+    assert.deepEqual(nextPress(reading, { buttons: ["Connect again"], links: [] }, { storeKeyRead: true, approved: true }), { action: "press", name: "Connect again" });
     assert.match(nextPress(reading, { buttons: ["Check connection"], links: [] }, { storeKeyRead: true }).because, /no Connect again button/);
   }
   const first = readStatusText(`Payment setup\nNot ready to sell\n${commerceFirstLine}`);
@@ -127,6 +127,74 @@ test("Stripe setup and every other control stay unpressed", () => {
     assert.notEqual(decision.name, name);
     assert.notEqual(decision.action, "press");
   }
+});
+
+test("approval is not a record that Connect again was pressed", () => {
+  const reading = readStatusText(noKeyLine);
+  assert.deepEqual(
+    nextPress(reading, { buttons: ["Connect again"], links: [] }, { approved: true, storeKeyRead: true }),
+    { action: "press", name: "Connect again" },
+  );
+  const again = nextPress(reading, { buttons: ["Connect again"], links: [] }, { approved: true, storeKeyRead: true, connectAgain: true });
+  assert.equal(again.action, "blocked");
+  assert.match(again.because, /pressed Connect again/);
+  assert.equal(nextPress({ ...reading, connectAgain: true }, { buttons: ["Connect again"], links: [] }, { storeKeyRead: true }).action, "blocked");
+});
+
+function screenElement(shot) {
+  const nodes = labels => labels.map(label => ({ nodeType: 1, innerText: label, parentElement: null, getAttribute: () => null }));
+  return {
+    innerText: shot.text,
+    querySelectorAll: selector => nodes(selector.includes("button") ? shot.buttons : shot.links),
+  };
+}
+
+test("Payments screen text and controls come from one observation", async () => {
+  const first = {
+    text: "Payment setup\nConnect payments: Not complete. Connect your DinkusKit account to check payment setup.",
+    buttons: ["Connect"],
+    links: [],
+  };
+  const second = {
+    text: "Payment setup\nConnected: Stripe test mode\nConnect payments: Connected: Stripe test mode.",
+    buttons: ["Reconnect"],
+    links: ["Continue setup at Stripe"],
+  };
+  let step = 0;
+  const phases = [first, second, second];
+  const take = () => phases[Math.min(step++, phases.length - 1)];
+  const main = {
+    innerText: async () => take().text,
+    getByRole: role => ({ allInnerTexts: async () => (role === "button" ? take().buttons : take().links) }),
+    evaluate: async fn => fn(screenElement(first)),
+  };
+  const screen = await readPaymentsScreen({ locator: () => main, goto: async () => {} });
+  assert.equal(screen.reading.asksToConnect, true);
+  assert.equal(screen.reading.connectedTest, false);
+  assert.deepEqual(screen.controls, { buttons: ["Connect"], links: [] });
+});
+
+test("Connect again is recorded only after this run presses it", async () => {
+  let clicked = false;
+  const asking = "Payment setup\nPayment status not checked\nConnect payments: Not checked. Select Connect again to get a new one.";
+  const main = {
+    innerText: async () => (clicked ? `${asking}\nUpdated` : asking),
+    getByRole: () => ({ click: async () => { clicked = true; } }),
+    evaluate: async fn => fn(screenElement({ text: asking, buttons: ["Connect again"], links: [] })),
+  };
+  const page = {
+    locator: () => main,
+    waitForResponse: async () => ({ ok: () => true, status: () => 200 }),
+    waitForFunction: async () => {},
+    goto: async () => {},
+  };
+  const before = await readPaymentsScreen(page);
+  assert.equal(before.reading.connectAgain, undefined);
+  assert.deepEqual(nextPress(before.reading, before.controls, { approved: true, storeKeyRead: true }), { action: "press", name: "Connect again" });
+  await pressNamed(page, "Connect again");
+  const after = await readPaymentsScreen(page);
+  assert.equal(after.reading.connectAgain, true);
+  assert.equal(nextPress(after.reading, after.controls, { approved: true, storeKeyRead: true }).action, "blocked");
 });
 
 test("an authorize address is DinkusKit's connect page with one connection id and nothing else", () => {
