@@ -6,8 +6,8 @@ import { renderLabelPdf, showLabelPicture } from "../support/label-pdf.mjs";
 import { completionProblems, numberOf, openOrder } from "../support/orders-admin.mjs";
 import { note } from "../support/proof.mjs";
 import { afterPress, chooseService, chosen, openRow, openShipping, openShippingOrder, orderView, printLabel, refusalShown, rowStatus,
-  SANDBOX_KIND, serviceChoices, serviceGroup, SERVICES, shippingAdmin, shippingRow, weightField } from "../support/shipping-admin.mjs";
-import { boughtMessage, expectedWeight, labelProblems, servicePrice } from "../support/shipping-text.mjs";
+  serviceChoices, serviceGroup, SERVICES, shippingAdmin, shippingRow, weightField } from "../support/shipping-admin.mjs";
+import { boughtMessage, expectedWeight, isSandboxKind, labelProblems, servicePrice } from "../support/shipping-text.mjs";
 import { notePlugins } from "../support/store-admin.mjs";
 import { pluginVersion } from "../support/store-plugins.mjs";
 import { journey, step } from "../support/steps.mjs";
@@ -94,7 +94,8 @@ test("Buy a label in the store admin", { tag: "@running" }, journey(async ({ pag
     if (!order.shipTo) throw new Error("The order's page shows no Ship to.");
     if (!await main.getByText("TEST order", { exact: true }).count()) throw new Error("The order's page doesn't say it's a TEST order.");
     // Hosted Ship gives TEST orders sandbox labels only while it runs on Pitney Bowes's sandbox; otherwise it offers practice labels.
-    if (await chosen(page, "Label kind") !== SANDBOX_KIND) throw new Error(`The label form offers "${await chosen(page, "Label kind")}", not a free Pitney Bowes sandbox label; hosted Ship isn't on Pitney Bowes's sandbox (or has no Pitney Bowes developer account set), so it offers TEST orders only practice labels.`);
+    const labelKind = await chosen(page, "Label kind");
+    if (!isSandboxKind(labelKind)) throw new Error(`The label form offers "${labelKind}", not a free Pitney Bowes sandbox label; hosted Ship isn't on Pitney Bowes's sandbox (or has no Pitney Bowes developer account set), so it offers TEST orders only practice labels.`);
     const box = await chosen(page, "Box");
     const weight = (await weightField(page).inputValue()).trim();
     const expected = expectedWeight(order.itemsWeight, box);
