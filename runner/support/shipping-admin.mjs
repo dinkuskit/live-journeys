@@ -11,7 +11,6 @@ import { menuLinks, openAdmin } from "./store-admin.mjs";
 // and an order's page shows Ship to beside Package or Label, then a Labels table of every label.
 
 export const SERVICES = { GA: "USPS Ground Advantage", PM: "USPS Priority Mail", EM: "USPS Priority Mail Express" };
-export const SANDBOX_KIND = "Free Pitney Bowes sandbox label (real sandbox price, nothing charged)";
 // The label form's USPS services once Ship has quoted them: radio choices, "USPS Ground Advantage · $5.12".
 const SERVICE_CHOICES = "USPS service and price";
 // The label form's weight field ("Package weight in ounces, items plus box (0.1 to 1120)").

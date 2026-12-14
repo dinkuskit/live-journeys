@@ -10,6 +10,21 @@
 export const SHIPPING_LABELS = ["Shipments", "Shipping"];
 export const SHIP_FOLDERS = ["Store", "Dinkus Ship"];
 
+/**
+ * The label form's sandbox Label kind choice for TEST orders: from Ship 0.4.0-beta.4
+ * (dinkuskit/ship c3cccd8) "Pitney Bowes sandbox (no charge)", before it "Free Pitney Bowes sandbox
+ * label (real sandbox price, nothing charged)". Anything else (such as a practice label) fails closed.
+ */
+export const SANDBOX_KINDS = [
+  "Pitney Bowes sandbox (no charge)",
+  "Free Pitney Bowes sandbox label (real sandbox price, nothing charged)",
+];
+
+/** Whether the label form's chosen Label kind is one of Ship's sandbox label choices. */
+export function isSandboxKind(text) {
+  return typeof text === "string" && SANDBOX_KINDS.includes(text.trim());
+}
+
 /** Where a plugin's Shipping page sits in the store admin. */
 const SHIPPING_PATH = /^\/_emdash\/admin\/plugins\/[^/]+\/shipping$/;
 

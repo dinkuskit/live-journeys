@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { boughtMessage, expectedWeight, labelProblems, orderPageText, ounces, servicePrice, shippingPages, statusText } from "../support/shipping-text.mjs";
+import { boughtMessage, expectedWeight, isSandboxKind, labelProblems, orderPageText, ounces, servicePrice, shippingPages, statusText } from "../support/shipping-text.mjs";
 
 const store = "https://store.example";
 
@@ -25,6 +25,24 @@ test("no other link counts as a Shipping page", () => {
     "/_emdash/admin/shipping",
     "http://[not a url",
   ], store), []);
+});
+
+test("both Ship's current and earlier sandbox Label kind choices count as sandbox labels", () => {
+  assert.equal(isSandboxKind("Pitney Bowes sandbox (no charge)"), true);
+  assert.equal(isSandboxKind("  Pitney Bowes sandbox (no charge)\n"), true);
+  assert.equal(isSandboxKind("Free Pitney Bowes sandbox label (real sandbox price, nothing charged)"), true);
+});
+
+test("practice labels and anything else are not a sandbox Label kind", () => {
+  for (const text of [
+    "Practice label (no postage)",
+    "Practice label (no Pitney Bowes, marked TEST - NOT POSTAGE)",
+    "Pitney Bowes sandbox",
+    "Pitney Bowes sandbox (no charge) extra",
+    "",
+    null,
+    undefined,
+  ]) assert.equal(isSandboxKind(text), false, String(text));
 });
 
 test("the bought message for a sandbox label gives its price and tracking number", () => {
