@@ -11,7 +11,7 @@ TEST cards and Ship sandbox labels only.
 - The **Live journeys** workflow runs every `@running` journey from its
   Run workflow button. Each plugin's Cut beta presses it after publishing a beta.
   It never runs on pull requests or pushes, and only one run is on the store at a time.
-- The **Tests** workflow runs the runner's offline checks on every pull request.
+- The **Tests** workflow runs the runner's offline checks, including the journey spec contract, on every pull request.
 
 Proof (steps, screenshots, console output, videos) goes to a private R2 bucket.
 The public run page shows only pass or fail, each journey's time and how much of

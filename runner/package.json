@@ -8,6 +8,7 @@
     "journey": "playwright test",
     "update-store": "DINKUS_E2E_UPDATE=1 playwright test --grep @update",
     "unit": "node --test unit/*.test.mjs",
+    "validate-specs": "node scripts/validate-specs.mjs",
     "finish": "DINKUS_E2E_MODE=finish playwright test tests/buy-and-ship.spec.mjs"
   },
   "devDependencies": {
